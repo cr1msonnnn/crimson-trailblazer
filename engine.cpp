@@ -72,7 +72,7 @@ void tick() {
     if (skin != gSkin || s.size != gStampSize) {
         gSkin = skin;
         gStampSize = s.size;
-        gStamp = skin ? trail::resize(skin->trail, gScale * trail::sizeScale(s.size) / skin->trail.density, 256)
+        gStamp = skin ? trail::trim(trail::resize(skin->trail, gScale * trail::sizeScale(s.size) / skin->trail.density, 256))
                       : trail::Sprite();
     }
     const trail::Sprite* sprite = gStamp.empty() ? nullptr : &gStamp;

@@ -329,7 +329,7 @@ private:
         float k = ps_ * 0.65f * trail::sizeScale(m.s.size);
         int most = (int)(120 * ps_);
         skinCursor_ = trail::resize(skin_->cursor, k / skin_->cursor.density, most);
-        skinTrail_ = trail::resize(skin_->trail, k / skin_->trail.density, most);
+        skinTrail_ = trail::trim(trail::resize(skin_->trail, k / skin_->trail.density, most));
     }
 
     // Shortens text with "..." until it fits.
