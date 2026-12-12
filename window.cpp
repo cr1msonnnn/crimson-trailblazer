@@ -353,7 +353,7 @@ bool init(HINSTANCE inst, Host& host, float dpiScale) {
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     wc.lpszClassName = L"CursorTrailblazerWindow";
     RegisterClassExW(&wc);
-    gWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, wc.lpszClassName, L"Cursor Trailblazer",
+    gWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_APPWINDOW, wc.lpszClassName, L"Crimson Trailblazer",
                            WS_POPUP | WS_SYSMENU | WS_MINIMIZEBOX, 0, 0, gW, gH,
                            nullptr, nullptr, inst, nullptr);
     return gWnd != nullptr;
@@ -392,6 +392,8 @@ void close(bool thenQuit, HWND owner) {
     gState = CLOSING;
     gStart = now();
 }
+
+HWND handle() { return gWnd; }
 
 void minimize() { ShowWindow(gWnd, SW_MINIMIZE); }
 

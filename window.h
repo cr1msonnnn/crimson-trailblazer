@@ -6,6 +6,7 @@
 namespace window {
 bool init(HINSTANCE inst, Host& host, float dpiScale);
 void open();
+HWND handle();     // the app window, to own dialogs
 void close(bool thenQuit, HWND owner);  // slides away, then destroys owner if asked
 void minimize();
 void refresh();     // after settings change elsewhere

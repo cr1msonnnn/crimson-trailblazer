@@ -75,7 +75,7 @@ struct Tween {
 };
 
 enum Kind { NONE, PAUSE, EXIT, LEN, SIZE_, DOT, CARD, MORE, BACKBTN, USE, BIG, SEARCH, GEAR,
-            SET_CLOSE, SCRIM, PANEL, STARTUP, TOTRAY, MIN, MAXBTN, CLOSE };
+            SET_CLOSE, SCRIM, PANEL, STARTUP, TOTRAY, MIN, MAXBTN, CLOSE, IMPORT, SKIN };
 // Cards: index 0-5 are colors, 6-7 are styles.
 inline int hid(Kind k, int i = 0) { return k * 100 + i; }
 
@@ -90,9 +90,9 @@ const Item kItems[8] = {
     {"Glow Ribbon", "One smooth streak of light that follows you around."},
     {"Classic Dots", "The rhythm-game classic: a neat line of fading dots."}};
 
-const Color WHITE{255, 255, 255}, BG{19, 16, 29}, BOX{37, 34, 64}, EDGE{61, 53, 104},
-    DIM{109, 98, 172}, PURPLE{88, 79, 153}, CYAN{174, 232, 255}, DARK{19, 16, 29},
-    KNOB{51, 82, 95};
+const Color WHITE{255, 255, 255}, BG{24, 14, 17}, BOX{52, 28, 34}, EDGE{112, 40, 52},
+    DIM{188, 88, 102}, CRIMSON{164, 40, 60}, ACCENT{255, 82, 96}, DARK{24, 10, 13},
+    KNOB{122, 20, 36};
 
 // Opening and closing: the window drops in from the top of the screen with a
 // slight tilt, and leaves the same way. u runs from 0 to 1.
@@ -183,7 +183,7 @@ public:
         g.save();
         rect(g, 0, 0, kWidth, kHeight, kRadius, BG);
         sidebar(g, m);
-        rect(g, 362, 20, 7, 660, 4, {26, 22, 48});
+        rect(g, 362, 20, 7, 660, 4, {44, 22, 28});
 
         float d = tw(dDetails_, details_ ? 1.f : 0.f, .25);
         if (d < 0.999f) layer(g, 1 + 0.08f * d, 1 - d, !details_, false);
@@ -211,6 +211,10 @@ private:
     int item_ = 0;
     double played_ = -10, wiggle_ = -10;
     std::string query_;
+    std::shared_ptr<const trail::Skin> skin_;  // the skin the two images below come from
+    int skinSize_ = -1;
+    float skinScale_ = 0;
+    trail::Sprite skinCursor_, skinTrail_;  // at preview size, in device pixels
     Tween dDetails_, dSolo_, dDot_, dStart_, dTray_, dPanel_, dSearch_, dShift_;
     std::map<int, Tween> dHover_, dMore_, dGrow_;
 
@@ -253,11 +257,13 @@ private:
 
     bool selected(int i) const {
         const Model& m = host_.model();
+        if (m.skinTrail()) return false;  // the skin's trail is showing instead
         return i < 6 ? m.s.color == i : m.s.style == i - 6;
     }
     void choose(int i) {
         Model& m = host_.model();
         if (i < 6) m.s.color = i; else m.s.style = i - 6;
+        if (m.skinTrail()) m.skinOn = false;
         host_.apply();
     }
 
@@ -281,31 +287,60 @@ private:
         case MIN: settings_ = false; host_.minimizeWindow(); break;
         case MAXBTN: wiggle_ = t; break;
         case CLOSE: settings_ = false; host_.closeWindow(); break;
+        case IMPORT: host_.importSkin(); break;
+        case SKIN: m.skinOn = !m.skinOn; if (m.skinOn) m.dot = true; host_.apply(); break;
         }
     }
 
     // Renders a trail through the same rasterizer as the desktop overlay.
     template <class F>
     void preview(Gfx& g, float x, float y, float w, float h, const trail::Settings& s,
-                 F path, double now, double life, float alpha) {
+                 F path, double now, double life, float alpha,
+                 const trail::Sprite* sprite = nullptr) {
         std::vector<trail::Point> pts;
         for (int i = 0; i <= 48; ++i) {
             double pt = now - life * (1 - i / 48.0);
             Pt p = path(pt);
             pts.push_back({p.x * ps_, p.y * ps_, pt});
         }
-        trailImage(g, x, y, w, h, s, pts, now, alpha);
+        trailImage(g, x, y, w, h, s, pts, now, alpha, sprite);
     }
     void trailImage(Gfx& g, float x, float y, float w, float h, const trail::Settings& s,
-                    const std::vector<trail::Point>& pts, double now, float alpha) {
+                    const std::vector<trail::Point>& pts, double now, float alpha,
+                    const trail::Sprite* sprite = nullptr) {
         int pw = (int)std::ceil(w * ps_), ph = (int)std::ceil(h * ps_);
         trail::Trail tr;
         for (const trail::Point& p : pts) tr.add(p.x, p.y, p.t);
         if (!tr.visible(now, s)) return;
         buf_.assign((size_t)pw * ph, 0);
         trail::Canvas c{buf_.data(), pw, pw, ph, 0, 0};
-        tr.draw(c, now, s, ps_ * 0.65f);
+        tr.draw(c, now, s, ps_ * 0.65f, sprite);
         g.image(buf_.data(), pw, ph, x, y, pw / ps_, ph / ps_, alpha);
+    }
+
+    // Resizes the skin's images for the preview when the skin or size changes.
+    void prepareSkin(const Model& m) {
+        if (skin_ == m.skin && skinSize_ == m.s.size && skinScale_ == ps_) return;
+        skin_ = m.skin;
+        skinSize_ = m.s.size;
+        skinScale_ = ps_;
+        skinCursor_ = skinTrail_ = trail::Sprite();
+        if (!skin_) return;
+        float k = ps_ * 0.65f * trail::sizeScale(m.s.size);
+        int most = (int)(120 * ps_);
+        skinCursor_ = trail::resize(skin_->cursor, k / skin_->cursor.density, most);
+        skinTrail_ = trail::resize(skin_->trail, k / skin_->trail.density, most);
+    }
+
+    // Shortens text with "..." until it fits.
+    std::string fit(Gfx& g, std::string s, float width, float size, int weight) {
+        if (g.textWidth(s.c_str(), size, weight) <= width) return s;
+        while (!s.empty()) {
+            while (!s.empty() && (s.back() & 0xC0) == 0x80) s.pop_back();  // whole UTF-8 characters
+            if (!s.empty()) s.pop_back();
+            if (g.textWidth((s + "...").c_str(), size, weight) <= width) break;
+        }
+        return s + "...";
     }
 
     // The cursor at the head of a preview trail: the dot, or a normal arrow.
@@ -337,7 +372,7 @@ private:
             return Color{(int)(a.r + (b.r - a.r) * c), (int)(a.g + (b.g - a.g) * c),
                          (int)(a.b + (b.b - a.b) * c), alpha};
         };
-        rect(g, x, y, 64, 26, 13, mix(off, CYAN));
+        rect(g, x, y, 64, 26, 13, mix(off, ACCENT));
         rect(g, x + 4 + 36 * v, y + 3, 20, 20, 10, mix(WHITE, KNOB));
     }
 
@@ -348,12 +383,13 @@ private:
             std::vector<uint32_t> px((size_t)n * n);
             trail::Canvas c{px.data(), n, n, n, 0, 0};
             float k = n / 176.f;
+            const float crimson[3] = {240, 36, 70};
             trail::capsule(c, 56 * k, 120 * k, 36 * k, 0.6f, 104 * k, 72 * k, 72 * k, 1.f,
-                           trail::kColors[0]);
+                           crimson);
             g.image(px.data(), n, n, 14, 14, 72, 72, 1);
         }
-        g.text(93, 24, "Cursor Trailblazer", 23, 700, CYAN);
-        g.text(93, 54, "meow meow meow", 17, 400, CYAN);
+        g.text(93, 24, "Crimson Trailblazer", 23, 700, ACCENT);
+        g.text(93, 54, "meow meow meow", 17, 400, ACCENT);
 
         // Pause and Exit. Exit is redundant when closing already quits.
         float solo = tw(dSolo_, m.toTray ? 0.f : 1.f, .22, EASE_BACK);
@@ -374,23 +410,38 @@ private:
             return Pt{152 + 82 * (float)std::cos(pt * 5.2), 131 + 72 * (float)std::sin(pt * 5.2)};
         };
         double pt = m.paused ? 0 : t_;
+        prepareSkin(m);
+        g.save();
+        g.clip(22, 179, 305, 263, 14);
         if (!m.paused)
-            preview(g, 22, 179, 305, 263, m.s, circle, pt, trail::kLifetimes[m.s.length], 1);
+            preview(g, 22, 179, 305, 263, m.s, circle, pt, trail::kLifetimes[m.s.length], 1,
+                    m.skinTrail() ? &skinTrail_ : nullptr);
         Pt h = circle(pt);
-        head(g, 22 + h.x, 179 + h.y, m.dot && !m.paused, m.s.color, m.s.size, 1);
+        if (m.dot && !m.paused && m.skinCursor()) {
+            float w = skinCursor_.w / ps_, ht = skinCursor_.h / ps_;
+            g.image(skinCursor_.px.data(), skinCursor_.w, skinCursor_.h, 22 + h.x - w / 2,
+                    179 + h.y - ht / 2, w, ht, 1);
+        } else {
+            head(g, 22 + h.x, 179 + h.y, m.dot && !m.paused, m.s.color, m.s.size, 1);
+        }
+        g.restore();
 
         centered(g, 174, 450, "Cursor preview", 20, 400, WHITE);
         static const char* lengths[] = {"Short", "Medium", "Long"};
         static const char* sizes[] = {"Small", "Medium", "Large"};
         std::string caption = std::string(kItems[m.s.color].name) + ", " + lengths[m.s.length] +
                               ", " + sizes[m.s.size] + ", " + kItems[6 + m.s.style].name;
+        if (m.skinTrail()) {
+            std::string rest = std::string(", ") + lengths[m.s.length] + ", " + sizes[m.s.size];
+            caption = fit(g, m.skin->name, 305 - g.textWidth(rest.c_str(), 14, 400), 14, 400) + rest;
+        }
         centered(g, 174, 477, caption.c_str(), 14, 400, WHITE);
 
         slider(g, 507, "Length", lengths[m.s.length], m.s.length, "Short", "Long", LEN);
         slider(g, 579, "Size", sizes[m.s.size], m.s.size, "Small", "Large", SIZE_);
 
         toggle(g, dDot_, 22, 651, m.dot, BOX, 1);
-        g.text(96, 656, "Dot Cursor", 13, 400, WHITE);
+        g.text(96, 656, m.skinCursor() ? "Skin Cursor" : "Dot Cursor", 13, 400, WHITE);
         hit(22, 647, 150, 34, hid(DOT));
     }
 
@@ -455,10 +506,47 @@ private:
             for (int i = 6; i < 8; ++i)
                 if (matches(i)) { card(g, i, x, 388 + shift, alpha); x += 278; }
         }
-        if (!colors && !styles) {
+        bool skins = skinMatches();
+        if (skins) skinSection(g, alpha);
+        if (!colors && !styles && !skins) {
             std::string none = "No matches for \"" + query_ + "\"";
-            g.text(402, 112, none.c_str(), 21, 400, fade({169, 163, 208}, alpha));
+            g.text(402, 112, none.c_str(), 21, 400, fade({208, 160, 166}, alpha));
         }
+    }
+
+    bool skinMatches() const {
+        const Model& m = host_.model();
+        std::string hay = "osu! skin import .osk " + (m.skin ? m.skin->name : std::string()), b = query_;
+        for (char& c : hay) c = (char)std::tolower((unsigned char)c);
+        for (char& c : b) c = (char)std::tolower((unsigned char)c);
+        while (!b.empty() && b.front() == ' ') b.erase(b.begin());
+        while (!b.empty() && b.back() == ' ') b.pop_back();
+        return hay.find(b) != std::string::npos;
+    }
+
+    void pill(Gfx& g, float x, float y, float w, const char* label, int id, Color fill, Color ink,
+              float alpha) {
+        float lift = 2 * tw(dHover_[id], hover_ == id ? 1.f : 0.f, .15);
+        rect(g, x, y - lift, w, 46, 23, fade(fill, alpha));
+        centered(g, x + w / 2, y + 12 - lift, label, 18, 700, fade(ink, alpha));
+        hit(x, y, w, 46, id);
+    }
+
+    void skinSection(Gfx& g, float alpha) {
+        const Model& m = host_.model();
+        g.text(402, 544, "osu! skin", 21, 700, fade(WHITE, alpha));
+        std::string note = "Use the cursor and trail from an .osk file";
+        if (m.skin) {
+            const char* parts = m.skin->cursor.empty()  ? "trail only"
+                                : m.skin->trail.empty() ? "cursor only"
+                                                        : "cursor and trail";
+            note = fit(g, m.skin->name, 600, 15, 400) + " (" + parts + ")";
+        }
+        g.text(402, 572, note.c_str(), 15, 400, fade(WHITE, alpha));
+        pill(g, 402, 604, 180, "Import .osk", hid(IMPORT), BOX, WHITE, alpha);
+        if (m.skin)
+            pill(g, 596, 604, 150, m.skinOn ? "In use" : "Use skin", hid(SKIN), m.skinOn ? ACCENT : BOX,
+                 m.skinOn ? DARK : WHITE, alpha);
     }
 
     void card(Gfx& g, int i, float x, float y, float alpha) {
@@ -488,7 +576,7 @@ private:
             Pt h = straight(0);
             head(g, x + h.x, y + h.y, m.dot, s.color, 1, alpha);
         }
-        if (selected(i)) outline(g, x - 1.5f, y - 1.5f, 260, 75, 13.5f, 3, fade(CYAN, alpha));
+        if (selected(i)) outline(g, x - 1.5f, y - 1.5f, 260, 75, 13.5f, 3, fade(ACCENT, alpha));
         g.text(x, y + 82, kItems[i].name, 20, 700, fade(WHITE, alpha));
         g.text(x, y + 106, "Built-in", 13, 400, fade(WHITE, alpha));
         hit(x, y, 257, 124, hid(CARD, i));
@@ -572,10 +660,10 @@ private:
                 g.fillPoly(p.data(), (int)p.size(), fade(c, alpha));
             };
             if (since >= 0.5) {
-                rect(g, x, y, w, h, h / 2, fade(CYAN, alpha));
+                rect(g, x, y, w, h, h / 2, fade(ACCENT, alpha));
             } else {
-                wave(0.45, 18, {92, 196, 238});
-                wave(0.5, 0, CYAN);
+                wave(0.45, 18, {214, 40, 62});
+                wave(0.5, 0, ACCENT);
             }
             g.restore();
 
@@ -624,7 +712,7 @@ private:
             else g.text(x + 54, y + 15, query_.c_str(), 20, 400, WHITE);
             if (focus_ && std::fmod(t_, 1.0) < 0.55) {
                 float cx = x + 55 + (query_.empty() ? 0 : g.textWidth(query_.c_str(), 20, 400));
-                rect(g, cx, y + 15, 2, 24, 1, CYAN);
+                rect(g, cx, y + 15, 2, 24, 1, ACCENT);
             }
             g.restore();
         }
@@ -652,7 +740,7 @@ private:
         float r = 27 - c;
         rect(g, x, y, w, h, r, BOX);
         outline(g, x + 1.5f, y + 1.5f, w - 3, h - 3, r - 1.5f, 3, EDGE);
-        gearIcon(g, x + 27 + 5 * c, y + 27 + 5 * c, 1.5708f * c, PURPLE, BOX);
+        gearIcon(g, x + 27 + 5 * c, y + 27 + 5 * c, 1.5708f * c, CRIMSON, BOX);
         if (settings_) {
             hit(x, y, w, h, hid(PANEL));
             hit(x + 8, y + 8, 48, 48, hid(GEAR));
@@ -701,13 +789,13 @@ private:
                 p = {1160 + dx * std::cos(a) - dy * std::sin(a), 57 + dx * std::sin(a) + dy * std::cos(a)};
             }
         }
-        g.fillPoly(sq.data(), (int)sq.size(), PURPLE);
+        g.fillPoly(sq.data(), (int)sq.size(), CRIMSON);
         g.restore();
         hit(1140, 37, 40, 40, hid(MAXBTN));
 
         grow(3, hid(CLOSE), 1225, 57);
-        stroke(g, {{1208, 40}, {1242, 74}}, 8, CYAN);
-        stroke(g, {{1242, 40}, {1208, 74}}, 8, CYAN);
+        stroke(g, {{1208, 40}, {1242, 74}}, 8, ACCENT);
+        stroke(g, {{1242, 40}, {1208, 74}}, 8, ACCENT);
         g.restore();
         hit(1201, 33, 48, 48, hid(CLOSE));
     }

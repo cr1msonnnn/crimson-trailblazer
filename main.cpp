@@ -1,5 +1,6 @@
-// Cursor Trailblazer: a click-through cursor trail for Windows.
-// Built twice: with the app window, and (-DTRAY_ONLY) as a tray icon only.
+// Crimson Trailblazer: a click-through cursor trail for Windows.
+// Built twice: with the app window, and (-DTRAY_ONLY) as the tray-only edition,
+// which keeps the original Cursor Trailblazer name.
 #define WIN32_LEAN_AND_MEAN
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -8,23 +9,29 @@
 #include <shellapi.h>
 #include <cstring>
 #include <cwchar>
+#include <string>
+#include <vector>
 #include "engine.h"
 #include "model.h"
 #ifndef TRAY_ONLY
+#include <commdlg.h>
+#include "skin.h"
 #include "window.h"
 #endif
 
 namespace {
 
-constexpr UINT WM_TRAY = WM_APP + 1, WM_OPEN = WM_APP + 2;
+constexpr UINT WM_TRAY = WM_APP + 1, WM_OPEN = WM_APP + 2, WM_IMPORT = WM_APP + 3;
 enum { ID_STYLE = 100, ID_COLOR = 200, ID_LENGTH = 300, ID_SIZE = 400,
        ID_PAUSE = 500, ID_STARTUP, ID_EXIT, ID_DOT, ID_OPEN };
 const wchar_t* kRunKey = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 const wchar_t* kAppName = L"CursorTrailblazer";
 #ifdef TRAY_ONLY
 const wchar_t* kClass = L"CursorTrailblazerTrayOnly";
+const wchar_t* kTitle = L"Cursor Trailblazer";
 #else
 const wchar_t* kClass = L"CursorTrailblazerApp";
+const wchar_t* kTitle = L"Crimson Trailblazer";
 #endif
 
 Model gModel;
@@ -36,29 +43,48 @@ wchar_t gIni[MAX_PATH];
 // Reload the user's own cursor scheme from Windows settings.
 void restoreCursor() { SystemParametersInfoW(SPI_SETCURSORS, 0, nullptr, 0); }
 
-HCURSOR makeDotCursor() {
-    const float radius = trail::kRadii[gModel.s.size] * gScale * 1.15f;
-    const int n = 2 * ((int)std::ceil(radius) + 1);
+// A cursor from straight-alpha BGRA pixels, with the hotspot in the middle.
+HCURSOR makeCursor(const uint32_t* px, int w, int h) {
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
-    bi.bmiHeader.biWidth = n;
-    bi.bmiHeader.biHeight = -n;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     void* bits = nullptr;
     HBITMAP color = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
     if (!color) return nullptr;
-    trail::dot((uint32_t*)bits, n, radius, gModel.s.color);
+    memcpy(bits, px, (size_t)w * h * 4);
     static const BYTE zeros[256 * 256 / 8] = {};
-    HBITMAP mask = CreateBitmap(n, n, 1, 1, zeros);
-    ICONINFO ii = {FALSE, (DWORD)(n / 2), (DWORD)(n / 2), mask, color};
+    HBITMAP mask = CreateBitmap(w, h, 1, 1, zeros);
+    ICONINFO ii = {FALSE, (DWORD)(w / 2), (DWORD)(h / 2), mask, color};
     HCURSOR cursor = (HCURSOR)CreateIconIndirect(&ii);
     DeleteObject(mask);
     DeleteObject(color);
     return cursor;
 }
 
-// Swap the pointing cursors for the dot. Text, resize and busy cursors are
+HCURSOR makeDotCursor() {
+    const float radius = trail::kRadii[gModel.s.size] * gScale * 1.15f;
+    const int n = 2 * ((int)std::ceil(radius) + 1);
+    std::vector<uint32_t> px((size_t)n * n);
+    trail::dot(px.data(), n, radius, gModel.s.color);
+    return makeCursor(px.data(), n, n);
+}
+
+HCURSOR makeSkinCursor(const trail::Sprite& image) {
+    float factor = gScale * trail::sizeScale(gModel.s.size) / image.density;
+    trail::Sprite s = trail::resize(image, factor, 256);
+    for (uint32_t& v : s.px) {  // back to straight alpha
+        uint32_t a = v >> 24;
+        if (!a) continue;
+        uint32_t r = (v >> 16 & 255) * 255 / a, g = (v >> 8 & 255) * 255 / a, b = (v & 255) * 255 / a;
+        v = a << 24 | r << 16 | g << 8 | b;
+    }
+    return makeCursor(s.px.data(), s.w, s.h);
+}
+
+// Swap the pointing cursors for the dot, or the skin's cursor. Text, resize and busy cursors are
 // left alone so you can still tell what the mouse will do.
 void applyCursor() {
     restoreCursor();
@@ -66,7 +92,9 @@ void applyCursor() {
     // Arrow, cross, up arrow, hand, help, app starting.
     const DWORD ids[] = {32512, 32515, 32516, 32649, 32651, 32650};
     for (DWORD id : ids) {
-        HCURSOR cursor = makeDotCursor();  // SetSystemCursor takes ownership
+        const trail::Sprite* image = gModel.skinCursor();
+        // SetSystemCursor takes ownership
+        HCURSOR cursor = image ? makeSkinCursor(*image) : makeDotCursor();
         if (cursor && !SetSystemCursor(cursor, id)) DestroyCursor(cursor);
     }
 }
@@ -111,7 +139,7 @@ void updateTray(DWORD action) {
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_TRAY;
         nid.hIcon = icon;
-        wcscpy(nid.szTip, gModel.paused ? L"Cursor Trailblazer (paused)" : L"Cursor Trailblazer");
+        swprintf(nid.szTip, 128, L"%ls%ls", kTitle, gModel.paused ? L" (paused)" : L"");
     }
     Shell_NotifyIconW(action, &nid);
     if (current) DestroyIcon(current);
@@ -132,6 +160,10 @@ void loadSettings() {
     gModel.s.size = read(L"size", 1, 2);
     gModel.dot = read(L"dot", 1, 1) != 0;
     gModel.toTray = read(L"tray", 1, 1) != 0;
+#ifndef TRAY_ONLY
+    gModel.skin = skin::load();
+    gModel.skinOn = gModel.skin && read(L"skin", 1, 1) != 0;
+#endif
 }
 
 void saveSettings() {
@@ -146,19 +178,29 @@ void saveSettings() {
     write(L"size", gModel.s.size);
     write(L"dot", gModel.dot);
     write(L"tray", gModel.toTray);
+#ifndef TRAY_ONLY
+    write(L"skin", gModel.skinOn);
+#endif
 }
 
-// Changes the Windows cursor only when something about the dot changed.
+// Changes the Windows cursor only when something about it changed.
 void updateCursor(bool force) {
     static int last = -1;
-    int key = gModel.dot && !gModel.paused ? 1 + gModel.s.size * 10 + gModel.s.color : 0;
-    if (force || key != last) applyCursor();
+    static const trail::Sprite* lastImage = nullptr;
+    const trail::Sprite* image = gModel.skinCursor();
+    int key = gModel.dot && !gModel.paused ? 1 + gModel.s.size * 10 + (image ? 0 : gModel.s.color) : 0;
+    if (force || key != last || image != lastImage) applyCursor();
     last = key;
+    lastImage = image;
+}
+
+void updateEngine() {
+    engine::set(gModel.s, gModel.paused, gModel.skinOn ? gModel.skin : nullptr);
 }
 
 void applySettings() {
     saveSettings();
-    engine::set(gModel.s, gModel.paused);
+    updateEngine();
     updateCursor(false);
     updateTray(NIM_MODIFY);
 #ifndef TRAY_ONLY
@@ -232,7 +274,40 @@ public:
         window::minimize();
 #endif
     }
+    // Opened from the message loop, not from inside the click that asked for it.
+    void importSkin() override { PostMessageW(gWnd, WM_IMPORT, 0, 0); }
 } gApp;
+
+#ifndef TRAY_ONLY
+void chooseSkin() {
+    static bool busy = false;
+    if (busy) return;
+    busy = true;
+    wchar_t path[1024] = L"";
+    OPENFILENAMEW dialog = {};
+    dialog.lStructSize = sizeof(dialog);
+    dialog.hwndOwner = window::handle();
+    dialog.lpstrFilter = L"osu! skins (*.osk)\0*.osk\0All files\0*.*\0";
+    dialog.lpstrFile = path;
+    dialog.nMaxFile = 1024;
+    dialog.lpstrTitle = L"Import an osu! skin";
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR;
+    if (GetOpenFileNameW(&dialog)) {
+        std::string error;
+        if (skin::import(path, error)) {
+            gModel.skin = skin::load();
+            gModel.skinOn = gModel.skin != nullptr;
+            gModel.dot = true;  // so the skin's cursor is shown
+            applySettings();
+        } else {
+            std::wstring text = L"That skin couldn't be imported: " +
+                                std::wstring(error.begin(), error.end()) + L".";
+            MessageBoxW(window::handle(), text.c_str(), kTitle, MB_OK | MB_ICONWARNING);
+        }
+    }
+    busy = false;
+}
+#endif
 
 void openWindow() {
 #ifndef TRAY_ONLY
@@ -292,11 +367,16 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
 #endif
         return 0;
     case WM_OPEN: openWindow(); return 0;
+#ifndef TRAY_ONLY
+    case WM_IMPORT: chooseSkin(); return 0;
+#endif
     case WM_COMMAND: {
         int id = LOWORD(wp);
         if (id == ID_EXIT) { gApp.quit(); return 0; }
         if (id == ID_OPEN) { openWindow(); return 0; }
         if (id == ID_STARTUP) { gApp.toggleStartup(); return 0; }
+        // Picking a built-in color or style replaces a skin's trail.
+        if (id >= ID_STYLE && id < ID_LENGTH && gModel.skinTrail()) gModel.skinOn = false;
         if (id == ID_PAUSE) gModel.paused = !gModel.paused;
         else if (id == ID_DOT) gModel.dot = !gModel.dot;
         else if (id >= ID_SIZE) gModel.s.size = id - ID_SIZE;
@@ -336,9 +416,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
 #endif
         if (!quiet)
             MessageBoxW(nullptr,
-                        L"Cursor Trailblazer is already running.\n\n"
+                        L"A Trailblazer app is already running.\n\n"
                         L"To switch versions, exit it from its tray icon first.",
-                        L"Cursor Trailblazer", MB_OK | MB_ICONINFORMATION);
+                        kTitle, MB_OK | MB_ICONINFORMATION);
         return 0;
     }
 
@@ -363,7 +443,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     gWnd = CreateWindowExW(WS_EX_TOOLWINDOW, kClass, kAppName, WS_POPUP, 0, 0, 0, 0,
                            nullptr, nullptr, inst, nullptr);
     if (!gWnd) return 1;
-    engine::set(gModel.s, gModel.paused);
+    updateEngine();
     if (!engine::start(inst, gScale)) return 1;
     gTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
     updateTray(NIM_ADD);
@@ -373,7 +453,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
 #ifndef TRAY_ONLY
     if (!window::init(inst, gApp, gScale)) {
         MessageBoxW(nullptr, L"The app window could not be created. The tray menu still works.",
-                    L"Cursor Trailblazer", MB_OK | MB_ICONWARNING);
+                    kTitle, MB_OK | MB_ICONWARNING);
     } else if (!quiet) {
         openWindow();
     }

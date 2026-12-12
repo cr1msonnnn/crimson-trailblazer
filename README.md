@@ -1,9 +1,9 @@
 <h1 align="center">
   <img src="icon.png" width="40" alt="" align="top">
-  Cursor Trailblazer
+  Crimson Trailblazer
 </h1>
 
-A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!.
+A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!. A fork of Cursor Trailblazer.
 
 ![Trail styles](preview.png)
 
@@ -12,15 +12,24 @@ A lightweight, click-through cursor trail for Windows, inspired by the trail in 
 - Glow ribbon or classic dots
 - Cyan, pink, gold, purple, green or rainbow
 - Three lengths and three sizes
+- Import an osu! skin (`.osk`) to use its cursor and cursor trail
 - Glowing dot cursor in your chosen color (turn it off with **Dot cursor** in the tray menu)
 - Tray menu with pause, start with Windows and exit
 - Written in C++ with the Win32 API, no other libraries
 
 ## Use
 
-Run `CursorTrailblazer.exe`, then click the tray icon to change settings. They are saved in `%APPDATA%\CursorTrailblazer.ini`.
+Run `CrimsonTrailblazer.exe`, then click the tray icon to change settings. They are saved in `%APPDATA%\CursorTrailblazer.ini`.
 
 If the app is force-closed (for example from Task Manager) and the dot stays behind, open the app and choose **Exit** to get your normal cursor back.
+
+### osu! skins
+
+Choose **Import .osk** in the app window. Only `cursor.png` and `cursortrail.png` are taken from the skin, using the `@2x` versions when it has them, and saved in `%APPDATA%\CursorTrailblazer\skin`. If a skin has just one of the two, the built-in one covers the other. Picking a built-in color or style switches back from the skin's trail; **Use skin** turns it on again.
+
+`skin.ini` is not read, so the cursor is always centered and does not rotate or expand, and `cursormiddle.png` is ignored.
+
+The tray-only edition (`CursorTrailblazer-Tray.exe`) keeps the original name and has no skin import.
 
 Known limits:
 
@@ -37,7 +46,7 @@ sh build.sh
 
 ## Contributing
 
-Issues and pull requests are welcome. Ideas for a start: custom trail images, sparkles and a settings window.
+Issues and pull requests are welcome. Ideas for a start: more skin settings, sparkles and a settings window.
 
 ## License
 

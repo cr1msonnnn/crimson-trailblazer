@@ -14,11 +14,15 @@ HANDLE gThread, gQuit;
 SRWLOCK gLock = SRWLOCK_INIT;
 trail::Settings gShared;  // guarded by gLock
 bool gSharedPaused = false;
+std::shared_ptr<const trail::Skin> gSharedSkin;
 
 // Everything below belongs to the trail thread.
 HWND gWnd;
 bool gShown = false;
 trail::Trail gTrail;
+std::shared_ptr<const trail::Skin> gSkin;  // the skin gStamp was made from
+int gStampSize = -1;
+trail::Sprite gStamp;  // the skin's trail image at its on-screen size
 HDC gMemDC;
 HBITMAP gBitmap;
 HGDIOBJ gOldBitmap;
@@ -62,7 +66,16 @@ void tick() {
     AcquireSRWLockShared(&gLock);
     trail::Settings s = gShared;
     bool paused = gSharedPaused;
+    std::shared_ptr<const trail::Skin> skin = gSharedSkin;
     ReleaseSRWLockShared(&gLock);
+
+    if (skin != gSkin || s.size != gStampSize) {
+        gSkin = skin;
+        gStampSize = s.size;
+        gStamp = skin ? trail::resize(skin->trail, gScale * trail::sizeScale(s.size) / skin->trail.density, 256)
+                      : trail::Sprite();
+    }
+    const trail::Sprite* sprite = gStamp.empty() ? nullptr : &gStamp;
 
     double t = now();
     if (paused) {
@@ -78,7 +91,8 @@ void tick() {
     if (!gTrail.visible(t, s)) { hideOverlay(); return; }
 
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    gTrail.bounds(trail::kRadii[s.size] * gScale + 2, x0, y0, x1, y1);
+    float reach = sprite ? std::max(sprite->w, sprite->h) / 2.f : trail::kRadii[s.size] * gScale;
+    gTrail.bounds(reach + 2, x0, y0, x1, y1);
     int left = std::max((int)std::floor(x0), GetSystemMetrics(SM_XVIRTUALSCREEN));
     int top = std::max((int)std::floor(y0), GetSystemMetrics(SM_YVIRTUALSCREEN));
     int right = std::min((int)std::ceil(x1), GetSystemMetrics(SM_XVIRTUALSCREEN) +
@@ -90,7 +104,7 @@ void tick() {
 
     for (int y = 0; y < h; ++y) memset(gPixels + (size_t)y * gBufW, 0, (size_t)w * 4);
     trail::Canvas canvas{gPixels, gBufW, w, h, (float)left, (float)top};
-    gTrail.draw(canvas, t, s, gScale);
+    gTrail.draw(canvas, t, s, gScale, sprite);
     GdiFlush();
 
     POINT dst = {left, top}, src = {0, 0};
@@ -155,10 +169,12 @@ bool start(HINSTANCE inst, float scale) {
     return gThread != nullptr;
 }
 
-void set(const trail::Settings& settings, bool paused) {
+void set(const trail::Settings& settings, bool paused,
+         std::shared_ptr<const trail::Skin> skin) {
     AcquireSRWLockExclusive(&gLock);
     gShared = settings;
     gSharedPaused = paused;
+    gSharedSkin = std::move(skin);
     ReleaseSRWLockExclusive(&gLock);
 }
 

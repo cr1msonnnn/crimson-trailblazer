@@ -4,6 +4,8 @@
 #include <cmath>
 #include <cstdint>
 #include <deque>
+#include <string>
+#include <vector>
 
 namespace trail {
 
@@ -27,6 +29,77 @@ struct Canvas {
     int stride, w, h;
     float originX, originY;
 };
+
+// An image from an imported skin.
+struct Sprite {
+    int w = 0, h = 0;
+    float density = 1;         // 2 for @2x images
+    std::vector<uint32_t> px;  // premultiplied BGRA, top-down
+    bool empty() const { return px.empty(); }
+};
+
+struct Skin {
+    Sprite cursor, trail;  // either may be empty, then the built-in one is used
+    std::string name;      // UTF-8
+};
+
+// How much bigger or smaller than medium each size is.
+inline float sizeScale(int size) { return kRadii[size] / kRadii[1]; }
+
+// A resized copy, never wider or taller than maxSide.
+inline Sprite resize(const Sprite& s, float factor, int maxSide) {
+    Sprite out;
+    if (s.empty()) return out;
+    factor = std::min(factor, (float)maxSide / std::max(s.w, s.h));
+    out.w = std::max(1, (int)std::lround(s.w * factor));
+    out.h = std::max(1, (int)std::lround(s.h * factor));
+    out.px.resize((size_t)out.w * out.h);
+    // Average several bilinear samples per pixel so shrinking stays smooth.
+    float sx = (float)s.w / out.w, sy = (float)s.h / out.h;
+    int n = std::clamp((int)std::ceil(std::max(sx, sy)), 1, 8);
+    for (int y = 0; y < out.h; ++y) {
+        for (int x = 0; x < out.w; ++x) {
+            float sum[4] = {};
+            for (int j = 0; j < n; ++j) {
+                for (int i = 0; i < n; ++i) {
+                    float u = std::clamp((x + (i + 0.5f) / n) * sx - 0.5f, 0.f, s.w - 1.f);
+                    float v = std::clamp((y + (j + 0.5f) / n) * sy - 0.5f, 0.f, s.h - 1.f);
+                    int u0 = (int)u, v0 = (int)v;
+                    int u1 = std::min(u0 + 1, s.w - 1), v1 = std::min(v0 + 1, s.h - 1);
+                    float fu = u - u0, fv = v - v0;
+                    const uint32_t q[4] = {s.px[(size_t)v0 * s.w + u0], s.px[(size_t)v0 * s.w + u1],
+                                           s.px[(size_t)v1 * s.w + u0], s.px[(size_t)v1 * s.w + u1]};
+                    const float k[4] = {(1 - fu) * (1 - fv), fu * (1 - fv), (1 - fu) * fv, fu * fv};
+                    for (int c = 0; c < 4; ++c)
+                        for (int m = 0; m < 4; ++m) sum[c] += k[m] * (q[m] >> (8 * c) & 255);
+                }
+            }
+            uint32_t v = 0;
+            for (int c = 0; c < 4; ++c) v |= (uint32_t)(sum[c] / (n * n) + 0.5f) << (8 * c);
+            out.px[(size_t)y * out.w + x] = v;
+        }
+    }
+    return out;
+}
+
+// Draws the sprite centred on (x, y), underneath what is already there.
+inline void stamp(Canvas& c, const Sprite& s, float x, float y, float alpha) {
+    int left = (int)std::floor(x - c.originX - s.w / 2.f + 0.5f);
+    int top = (int)std::floor(y - c.originY - s.h / 2.f + 0.5f);
+    uint32_t fadeBy = (uint32_t)(std::clamp(alpha, 0.f, 1.f) * 255.f + 0.5f);
+    for (int j = std::max(0, -top); j < std::min(s.h, c.h - top); ++j) {
+        uint32_t* row = c.px + (size_t)(top + j) * c.stride;
+        for (int i = std::max(0, -left); i < std::min(s.w, c.w - left); ++i) {
+            uint32_t src = s.px[(size_t)j * s.w + i], dst = row[left + i];
+            uint32_t k = fadeBy * (255 - (dst >> 24));
+            if (!(src >> 24) || !k) continue;
+            uint32_t out = 0;
+            for (int shift = 0; shift < 32; shift += 8)
+                out |= ((dst >> shift & 255) + (src >> shift & 255) * k / 65025) << shift;
+            row[left + i] = out;
+        }
+    }
+}
 
 inline void hueToRgb(float hue, float out[3]) {
     for (int i = 0; i < 3; ++i) {
@@ -132,12 +205,16 @@ public:
         return true;
     }
 
-    void draw(Canvas& c, double now, const Settings& s, float scale) const {
+    // With a sprite (already at its final size) it is stamped along the path
+    // in place of the built-in ribbon or dots.
+    void draw(Canvas& c, double now, const Settings& s, float scale,
+              const Sprite* sprite = nullptr) const {
         if (!visible(now, s)) return;
         const double life = kLifetimes[s.length];
         const float radius = kRadii[s.size] * scale;
         const int n = (int)pts.size();
         float carry = 0;  // distance since the last dot
+        const float gap = sprite ? std::max(2.f, std::min(sprite->w, sprite->h) * 0.2f) : 0;
 
         // Walk from the head backwards so dots stay anchored to the cursor.
         for (int i = n - 2; i >= 0; --i) {
@@ -168,7 +245,13 @@ public:
                     for (int j = 0; j < 3; ++j) rgb[j] = kColors[s.color][j];
 
                 if (f0 > 0.f || f1 > 0.f) {
-                    if (s.style == 0) {
+                    if (sprite) {
+                        carry += std::hypot(qx - px, qy - py);
+                        if (carry >= gap) {
+                            carry = 0;
+                            stamp(c, *sprite, qx, qy, f1);
+                        }
+                    } else if (s.style == 0) {
                         capsule(c, px, py, radius * (0.35f + 0.65f * f0), f0,
                                 qx, qy, radius * (0.35f + 0.65f * f1), f1, rgb);
                     } else {
