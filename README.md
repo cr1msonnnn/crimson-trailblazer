@@ -5,6 +5,8 @@
 
 A lightweight, click-through cursor trail for Windows, inspired by the trail in rhythm games such as osu!. A fork of Cursor Trailblazer.
 
+Code is very highly assisted by Claude
+
 ![Trail styles](preview.png)
 
 ## Features
