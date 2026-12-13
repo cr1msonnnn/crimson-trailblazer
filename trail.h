@@ -15,14 +15,16 @@ struct Settings {
     int style = 0;   // 0 = glow ribbon, 1 = classic dots
     int color = 0;   // index into kColors, kRainbow = rainbow
     int length = 1;  // 0 short, 1 medium, 2 long
-    int size = 1;    // 0 small, 1 medium, 2 large
+    int size = 100;  // percent of medium, kMinSize to kMaxSize
 };
 
 constexpr int kRainbow = 5;
 constexpr float kColors[5][3] = {
     {60, 200, 255}, {255, 90, 180}, {255, 190, 40}, {170, 110, 255}, {120, 255, 130}};
 constexpr double kLifetimes[3] = {0.12, 0.22, 0.45};
-constexpr float kRadii[3] = {9.f, 14.f, 21.f};
+constexpr float kTrailRadius = 14.f;  // at 100%
+constexpr int kMinSize = 10, kMaxSize = 200;
+constexpr int kSizePresets[3] = {64, 100, 150};  // small, medium, large
 
 struct Canvas {
     uint32_t* px;          // premultiplied BGRA, top-down
@@ -44,7 +46,8 @@ struct Skin {
 };
 
 // How much bigger or smaller than medium each size is.
-inline float sizeScale(int size) { return kRadii[size] / kRadii[1]; }
+inline float sizeScale(int size) { return size / 100.f; }
+inline float radiusOf(int size) { return kTrailRadius * sizeScale(size); }
 
 // A resized copy, never wider or taller than maxSide.
 inline Sprite resize(const Sprite& s, float factor, int maxSide) {
@@ -258,7 +261,7 @@ public:
               const Sprite* sprite = nullptr) const {
         if (!visible(now, s)) return;
         const double life = kLifetimes[s.length];
-        const float radius = kRadii[s.size] * scale;
+        const float radius = radiusOf(s.size) * scale;
         const int n = (int)pts.size();
         // Stamps sit close enough together to read as one continuous line.
         const float gap = sprite ? std::max(1.f, std::min(sprite->w, sprite->h) * 0.1f) : 0;

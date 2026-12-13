@@ -65,7 +65,8 @@ HCURSOR makeCursor(const uint32_t* px, int w, int h) {
 }
 
 HCURSOR makeDotCursor() {
-    const float radius = trail::kRadii[gModel.s.size] * gScale * 1.15f;
+    // Windows cursors top out at 256 px.
+    const float radius = std::min(trail::radiusOf(gModel.s.size) * gScale * 1.15f, 126.f);
     const int n = 2 * ((int)std::ceil(radius) + 1);
     std::vector<uint32_t> px((size_t)n * n);
     trail::dot(px.data(), n, radius, gModel.s.color);
@@ -87,8 +88,10 @@ HCURSOR makeSkinCursor(const trail::Sprite& image) {
 // Swap the pointing cursors for the dot, or the skin's cursor. Text, resize and busy cursors are
 // left alone so you can still tell what the mouse will do.
 void applyCursor() {
-    restoreCursor();
-    if (!gModel.dot || gModel.paused) return;
+    if (!gModel.dot || gModel.paused) {
+        restoreCursor();
+        return;
+    }
     // Arrow, cross, up arrow, hand, help, app starting.
     const DWORD ids[] = {32512, 32515, 32516, 32649, 32651, 32650};
     for (DWORD id : ids) {
@@ -157,7 +160,9 @@ void loadSettings() {
     gModel.s.style = read(L"style", 0, 1);
     gModel.s.color = read(L"color", 0, trail::kRainbow);
     gModel.s.length = read(L"length", 1, 2);
-    gModel.s.size = read(L"size", 1, 2);
+    // "size" is the preset number that versions without exact sizes saved.
+    int preset = trail::kSizePresets[read(L"size", 1, 2)];
+    gModel.s.size = std::max(read(L"sizePercent", preset, trail::kMaxSize), trail::kMinSize);
     gModel.dot = read(L"dot", 1, 1) != 0;
     gModel.toTray = read(L"tray", 1, 1) != 0;
 #ifndef TRAY_ONLY
@@ -175,7 +180,7 @@ void saveSettings() {
     write(L"style", gModel.s.style);
     write(L"color", gModel.s.color);
     write(L"length", gModel.s.length);
-    write(L"size", gModel.s.size);
+    write(L"sizePercent", gModel.s.size);
     write(L"dot", gModel.dot);
     write(L"tray", gModel.toTray);
 #ifndef TRAY_ONLY
@@ -188,7 +193,7 @@ void updateCursor(bool force) {
     static int last = -1;
     static const trail::Sprite* lastImage = nullptr;
     const trail::Sprite* image = gModel.skinCursor();
-    int key = gModel.dot && !gModel.paused ? 1 + gModel.s.size * 10 + (image ? 0 : gModel.s.color) : 0;
+    int key = gModel.dot && !gModel.paused ? 1 + gModel.s.size * 16 + (image ? 0 : gModel.s.color) : 0;
     if (force || key != last || image != lastImage) applyCursor();
     last = key;
     lastImage = image;
@@ -344,7 +349,10 @@ void showMenu() {
     sub(L"Style", choiceMenu(ID_STYLE, styles, 2, gModel.s.style));
     sub(L"Color", choiceMenu(ID_COLOR, colors, 6, gModel.s.color));
     sub(L"Length", choiceMenu(ID_LENGTH, lengths, 3, gModel.s.length));
-    sub(L"Size", choiceMenu(ID_SIZE, sizes, 3, gModel.s.size));
+    int preset = -1;  // nothing ticked for a size in between
+    for (int i = 0; i < 3; ++i)
+        if (gModel.s.size == trail::kSizePresets[i]) preset = i;
+    sub(L"Size", choiceMenu(ID_SIZE, sizes, 3, preset));
     AppendMenuW(menu, MF_STRING | (gModel.dot ? MF_CHECKED : 0), ID_DOT, L"Dot cursor");
     AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(menu, MF_STRING | (gModel.paused ? MF_CHECKED : 0), ID_PAUSE, L"Pause");
@@ -384,7 +392,7 @@ LRESULT CALLBACK wndProc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (id >= ID_STYLE && id < ID_LENGTH && gModel.skinTrail()) gModel.skinOn = false;
         if (id == ID_PAUSE) gModel.paused = !gModel.paused;
         else if (id == ID_DOT) gModel.dot = !gModel.dot;
-        else if (id >= ID_SIZE) gModel.s.size = id - ID_SIZE;
+        else if (id >= ID_SIZE) gModel.s.size = trail::kSizePresets[(id - ID_SIZE) % 3];
         else if (id >= ID_LENGTH) gModel.s.length = id - ID_LENGTH;
         else if (id >= ID_COLOR) gModel.s.color = id - ID_COLOR;
         else if (id >= ID_STYLE) gModel.s.style = id - ID_STYLE;

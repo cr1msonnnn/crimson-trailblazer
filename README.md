@@ -20,7 +20,7 @@ Code is very highly assisted by Claude
 
 | File | What you get |
 | --- | --- |
-| `CursorTrailblazer.exe` | The app window, plus the tray icon |
+| `CrimsonTrailblazer.exe` | The app window, plus the tray icon |
 | `CursorTrailblazer-Tray.exe` | Tray icon only, like the classic |
 
 They share the same settings. Run one at a time.
@@ -29,7 +29,7 @@ They share the same settings. Run one at a time.
 
 - Glow ribbon or classic dots
 - Cyan, pink, gold, purple, green or rainbow
-- Three lengths and three sizes
+- Three lengths, and any size from 0.1x to 2x: drag, type it, or step it with the arrows (Shift for bigger steps)
 - Import an osu! skin (`.osk`) to use its cursor and cursor trail
 - Glowing dot cursor in your chosen color (turn it off with **Dot cursor** in the tray menu)
 - App window with live previews, search, details pages and animations

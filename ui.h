@@ -76,7 +76,8 @@ struct Tween {
 };
 
 enum Kind { NONE, PAUSE, EXIT, LEN, SIZE_, DOT, CARD, MORE, BACKBTN, USE, BIG, SEARCH, GEAR,
-            SET_CLOSE, SCRIM, PANEL, STARTUP, TOTRAY, MIN, MAXBTN, CLOSE, IMPORT, SKIN };
+            SET_CLOSE, SCRIM, PANEL, STARTUP, TOTRAY, MIN, MAXBTN, CLOSE, IMPORT, SKIN,
+            SIZEBOX, SIZEDOWN, SIZEUP, PRESET };
 // Cards: index 0-5 are colors, 6-7 are styles.
 inline int hid(Kind k, int i = 0) { return k * 100 + i; }
 
@@ -92,7 +93,7 @@ const Item kItems[8] = {
     {"Classic Dots", "The rhythm-game classic: a neat line of fading dots."}};
 
 const Color WHITE{255, 255, 255}, BG{24, 14, 17}, BOX{52, 28, 34}, EDGE{112, 40, 52},
-    DIM{188, 88, 102}, CRIMSON{164, 40, 60}, PURPLE{88, 79, 153}, ACCENT{255, 82, 96}, DARK{24, 10, 13},
+    DIM{188, 88, 102}, CRIMSON{164, 40, 60}, ACCENT{255, 82, 96}, DARK{24, 10, 13},
     KNOB{122, 20, 36};
 
 // Opening and closing: the window drops in from the top of the screen with a
@@ -163,6 +164,35 @@ inline void turnBlit(const uint32_t* src, int sw, int sh, uint32_t* dst, int str
     }
 }
 
+// A size in percent as it is shown: 100 is "1.00x".
+inline std::string sizeText(int size) {
+    char text[16];
+    std::snprintf(text, sizeof text, "%d.%02dx", size / 100, size % 100);
+    return text;
+}
+
+// Reads a typed size such as "1.25", "1,25", ".5" or "2x" into percent, kept
+// within the allowed range. False if it isn't a number.
+inline bool parseSize(std::string text, int& size) {
+    if (!text.empty() && (text.back() == 'x' || text.back() == 'X')) text.pop_back();
+    double value = 0, place = 1;
+    bool point = false, digits = false;
+    for (char c : text) {
+        if (c >= '0' && c <= '9') {
+            digits = true;
+            if (point) value += (c - '0') * (place /= 10);
+            else value = value * 10 + (c - '0');
+        } else if ((c == '.' || c == ',') && !point) {
+            point = true;
+        } else {
+            return false;
+        }
+    }
+    if (!digits) return false;
+    size = (int)std::lround(std::clamp(value * 100, (double)trail::kMinSize, (double)trail::kMaxSize));
+    return true;
+}
+
 class Ui {
 public:
     bool animations = true;  // off when Windows animations are turned off
@@ -183,6 +213,7 @@ public:
         mx_ = x; my_ = y;
         hover_ = hitAt(x, y);
         if (drag_ == LEN || drag_ == SIZE_) slide(x);
+        flush(t);
         if (hover_ == hid(BIG)) {
             float lx = x - 402, ly = y - 107;
             trail_.push_back({lx, ly, t});
@@ -195,10 +226,20 @@ public:
         down_ = hover_;
         int k = down_ / 100;
         if (down_ != hid(SEARCH)) focus_ = false;
+        if (down_ != hid(SIZEBOX)) commit();  // clicking elsewhere keeps what was typed
+        sizeFocus_ = k == SIZE_ || k == SIZEBOX || k == SIZEDOWN || k == SIZEUP || k == PRESET;
+        if (down_ == hid(SIZEBOX) && !typing_) typing_ = fresh_ = true;
+        if (k == SIZEDOWN || k == SIZEUP) {
+            step(k == SIZEUP ? 1 : -1);
+            repeatAt_ = t + 0.4;  // holding the button repeats
+        }
         if (k == LEN || k == SIZE_) { drag_ = k; slide(x); }
+        flush(t);
     }
     void mouseUp(float x, float y, double t) {
         mouseMove(x, y, t);
+        repeatAt_ = 0;
+        flush(t, true);
         if (drag_) { drag_ = 0; down_ = 0; return; }
         int id = hitAt(x, y);
         if (id && id == down_) click(id, t);
@@ -208,7 +249,28 @@ public:
         if (!details_ && my_ >= 164 && my_ < 320 && mx_ > 394)
             scroll_ = std::clamp(scroll_ + amount, 0.f, maxScroll_);
     }
+    // The mouse was taken away while a button was held.
+    void release() {
+        drag_ = down_ = 0;
+        repeatAt_ = 0;
+        flush(t_, true);
+    }
+    void blur() {
+        commit();
+        sizeFocus_ = false;
+    }
+    // Arrow keys change the size once its control has been clicked.
+    void arrow(int direction, bool big) {
+        if (!sizeFocus_) return;
+        bool wasTyping = typing_;
+        commit();
+        step(direction * (big ? 10 : 1));
+        if (wasTyping) typing_ = fresh_ = true;
+        flush(t_);
+    }
+    bool textAt(float x, float y) const { return hitAt(x, y) == hid(SIZEBOX); }
     void typed(unsigned ch) {
+        if (sizeFocus_) { typeSize(ch); return; }
         if (!focus_) return;
         if (ch == 8) {
             while (!query_.empty() && (query_.back() & 0xC0) == 0x80) query_.pop_back();
@@ -223,7 +285,13 @@ public:
         searching_ = false;
         scroll_ = 0;
     }
-    void escape() { settings_ = false; searching_ = false; focus_ = false; }
+    void escape() {  // throws away a half-typed size
+        settings_ = false;
+        searching_ = false;
+        focus_ = false;
+        typing_ = sizeFocus_ = false;
+        flush(t_, true);
+    }
 
     // --- drawing ---
     // pixelScale is device pixels per design unit, used for the preview images.
@@ -232,11 +300,16 @@ public:
         ps_ = pixelScale;
         hits_.clear();
         Model& m = host_.model();
+        if (repeatAt_ > 0 && t >= repeatAt_ && hover_ == down_) {
+            step(down_ / 100 == SIZEUP ? 1 : -1);
+            repeatAt_ = t + 0.05;
+        }
+        flush(t);
 
         g.save();
         rect(g, 0, 0, width, height, maximized ? 0 : kRadius, BG);
         sidebar(g, m);
-        rect(g, 362, 20, 7, height - 40, 4, {26, 22, 48});
+        rect(g, 362, 20, 7, height - 40, 4, {44, 22, 28});
 
         float d = tw(dDetails_, details_ ? 1.f : 0.f, .25);
         if (d < 0.999f) layer(g, 1 + 0.08f * d, 1 - d, !details_, false);
@@ -270,6 +343,12 @@ private:
     bool details_ = false, searching_ = false, focus_ = false, settings_ = false;
     int item_ = 0;
     double played_ = -10;
+    bool sizeFocus_ = false;  // arrow keys and digits go to the size
+    bool typing_ = false;     // a size is being typed into the box
+    bool fresh_ = false;      // the box's old value is selected, to be typed over
+    std::string entry_;
+    bool pending_ = false;    // a new size hasn't been applied yet
+    double applied_ = -10, repeatAt_ = 0;
     std::string query_;
     std::shared_ptr<const trail::Skin> skin_;  // the skin the two images below come from
     int skinSize_ = -1;
@@ -303,9 +382,63 @@ private:
     void hit(float x, float y, float w, float h, int id) { hits_.push_back({x, y, w, h, id}); }
 
     void slide(float x) {
-        int v = (int)std::lround(std::clamp((x - 31.5f) / 286.f, 0.f, 1.f) * 2);
-        int& target = drag_ == LEN ? host_.model().s.length : host_.model().s.size;
-        if (v != target) { target = v; host_.apply(); }
+        float at = std::clamp((x - 31.5f) / 286.f, 0.f, 1.f);
+        if (drag_ == LEN) {
+            int v = (int)std::lround(at * 2);
+            if (v != host_.model().s.length) { host_.model().s.length = v; host_.apply(); }
+            return;
+        }
+        int v = trail::kMinSize + (int)std::lround(at * (trail::kMaxSize - trail::kMinSize));
+        for (int preset : trail::kSizePresets)
+            if (std::abs(v - preset) <= 2) v = preset;  // easy to land on exactly
+        setSize(v);
+    }
+
+    // Where a size sits along its slider.
+    static float sizeX(int size) {
+        return 31.5f + 286.f * (size - trail::kMinSize) / (trail::kMaxSize - trail::kMinSize);
+    }
+    void setSize(int size) {
+        size = std::clamp(size, trail::kMinSize, trail::kMaxSize);
+        if (size == host_.model().s.size) return;
+        host_.model().s.size = size;
+        pending_ = true;
+    }
+    void step(int amount) { setSize(host_.model().s.size + amount); }
+    // Applying saves to disk and rebuilds the cursor, so while a size is changing
+    // quickly do it at most 30 times a second.
+    void flush(double t, bool now = false) {
+        if (!pending_ || (!now && t - applied_ < 0.033)) return;
+        pending_ = false;
+        applied_ = t;
+        host_.apply();
+    }
+
+    // Takes the typed size, if there is a usable one.
+    void commit() {
+        if (!typing_) return;
+        typing_ = false;
+        int size;
+        if (!fresh_ && parseSize(entry_, size)) {
+            setSize(size);
+            flush(t_, true);
+        }
+    }
+    void typeSize(unsigned ch) {
+        bool number = (ch >= '0' && ch <= '9') || ch == '.' || ch == ',';
+        if (ch == 13) {
+            if (typing_) commit();
+            else typing_ = fresh_ = true;
+            return;
+        }
+        if (!number && ch != 8) return;
+        if (!typing_) typing_ = fresh_ = true;
+        if (fresh_) { entry_.clear(); fresh_ = false; }
+        if (ch == 8) {
+            if (!entry_.empty()) entry_.pop_back();
+        } else if (entry_.size() < 4) {
+            entry_ += (char)ch;
+        }
     }
 
     bool matches(int i) const {
@@ -351,6 +484,7 @@ private:
         case CLOSE: settings_ = false; host_.closeWindow(); break;
         case IMPORT: host_.importSkin(); break;
         case SKIN: m.skinOn = !m.skinOn; if (m.skinOn) m.dot = true; host_.apply(); break;
+        case PRESET: setSize(trail::kSizePresets[i]); flush(t, true); break;
         }
     }
 
@@ -408,7 +542,7 @@ private:
     // The cursor at the head of a preview trail: the dot, or a normal arrow.
     void head(Gfx& g, float x, float y, bool dot, int color, int size, float alpha) {
         if (dot) {
-            float radius = trail::kRadii[size] * 0.65f * 1.7f;
+            float radius = trail::radiusOf(size) * 0.65f * 1.7f;
             int n = 2 * ((int)std::ceil(radius * ps_) + 1);
             std::vector<uint32_t> px((size_t)n * n);
             trail::dot(px.data(), n, radius * ps_, color);
@@ -476,9 +610,9 @@ private:
         double pt = m.paused ? 0 : t_;
         prepareSkin(m);
         g.save();
-        g.clip(22, 179, 305, 263, 14);
+        g.clip(22, 179, 305, tall, 14);
         if (!m.paused)
-            preview(g, 22, 179, 305, 263, m.s, circle, pt, trail::kLifetimes[m.s.length], 1,
+            preview(g, 22, 179, 305, tall, m.s, circle, pt, trail::kLifetimes[m.s.length], 1,
                     m.skinTrail() ? &skinTrail_ : nullptr);
         Pt h = circle(pt);
         if (m.dot && !m.paused && m.skinCursor()) {
@@ -492,21 +626,21 @@ private:
 
         centered(g, 174, 450 + down, "Cursor preview", 20, 400, WHITE);
         static const char* lengths[] = {"Short", "Medium", "Long"};
-        static const char* sizes[] = {"Small", "Medium", "Large"};
+        const std::string size = sizeText(m.s.size);
         std::string caption = std::string(kItems[m.s.color].name) + ", " + lengths[m.s.length] +
-                              ", " + sizes[m.s.size] + ", " + kItems[6 + m.s.style].name;
+                              ", " + size + ", " + kItems[6 + m.s.style].name;
         if (m.skinTrail()) {
-            std::string rest = std::string(", ") + lengths[m.s.length] + ", " + sizes[m.s.size];
+            std::string rest = std::string(", ") + lengths[m.s.length] + ", " + size;
             caption = fit(g, m.skin->name, 305 - g.textWidth(rest.c_str(), 14, 400), 14, 400) + rest;
         }
-        centered(g, 174, 477, caption.c_str(), 14, 400, WHITE);
+        centered(g, 174, 477 + down, caption.c_str(), 14, 400, WHITE);
 
         slider(g, 507 + down, "Length", lengths[m.s.length], m.s.length, "Short", "Long", LEN);
-        slider(g, 579 + down, "Size", sizes[m.s.size], m.s.size, "Small", "Large", SIZE_);
+        sizeControl(g, m, 579 + down);
 
-        toggle(g, dDot_, 22, 651, m.dot, BOX, 1);
-        g.text(96, 656, m.skinCursor() ? "Skin Cursor" : "Dot Cursor", 13, 400, WHITE);
-        hit(22, 647, 150, 34, hid(DOT));
+        toggle(g, dDot_, 22, 651 + down, m.dot, BOX, 1);
+        g.text(96, 656 + down, m.skinCursor() ? "Skin Cursor" : "Dot Cursor", 13, 400, WHITE);
+        hit(22, 647 + down, 150, 34, hid(DOT));
     }
 
     void slider(Gfx& g, float y, const char* label, const char* value, int v, const char* lo,
@@ -520,6 +654,49 @@ private:
         g.text(22, y + 46, lo, 12, 400, WHITE);
         right(g, 327, y + 46, hi, 12, 400, WHITE);
         hit(22, y + 20, 305, 26, hid(k));
+    }
+
+    // A slider with a box to type an exact size in, or step it with arrows. The
+    // old presets label their places on the slider and can be clicked.
+    void sizeControl(Gfx& g, const Model& m, float y) {
+        const int size = m.s.size;
+        g.text(22, y, "Size", 15, 700, WHITE);
+
+        const float bx = 207, by = y - 6, bw = 120, bh = 26;
+        rect(g, bx, by, bw, bh, 8, BOX);
+        outline(g, bx + 0.75f, by + 0.75f, bw - 1.5f, bh - 1.5f, 7.25f, 1.5f,
+                sizeFocus_ ? ACCENT : EDGE);
+        const float cy = by + bh / 2;
+        auto chevron = [&](float cx, int way, int id, bool atLimit) {
+            Color c = atLimit ? EDGE : hover_ == id ? WHITE : ACCENT;
+            stroke(g, {{cx - 2.5f * way, cy - 5}, {cx + 2.5f * way, cy}, {cx - 2.5f * way, cy + 5}},
+                   2.2f, c);
+        };
+        chevron(bx + 13, -1, hid(SIZEDOWN), size <= trail::kMinSize);
+        chevron(bx + bw - 13, 1, hid(SIZEUP), size >= trail::kMaxSize);
+        const std::string shown = typing_ && !fresh_ ? entry_ : sizeText(size);
+        const float middle = bx + bw / 2, w = g.textWidth(shown.c_str(), 15, 700);
+        if (typing_ && fresh_) rect(g, middle - w / 2 - 3, by + 4, w + 6, bh - 8, 4, ACCENT);
+        centered(g, middle, y - 2, shown.c_str(), 15, 700, typing_ && fresh_ ? DARK : WHITE);
+        if (typing_ && !fresh_ && std::fmod(t_, 1.0) < 0.55)
+            rect(g, middle + w / 2 + 1, by + 5, 1.5f, bh - 10, 0.75f, ACCENT);
+        hit(bx, by, 26, bh, hid(SIZEDOWN));
+        hit(bx + 26, by, bw - 52, bh, hid(SIZEBOX));
+        hit(bx + bw - 26, by, 26, bh, hid(SIZEUP));
+
+        rect(g, 22, y + 28, 305, 10, 5, BOX);
+        for (int preset : trail::kSizePresets) rect(g, sizeX(preset) - 1, y + 29, 2, 8, 1, DIM);
+        float r = drag_ == SIZE_ ? 12.f : 9.5f;
+        rect(g, sizeX(size) - r, y + 33 - r, r * 2, r * 2, r, WHITE);
+        hit(22, y + 20, 305, 26, hid(SIZE_));
+        static const char* names[] = {"Small", "Medium", "Large"};
+        for (int i = 0; i < 3; ++i) {
+            const int preset = trail::kSizePresets[i], id = hid(PRESET, i);
+            const bool on = size == preset;
+            centered(g, sizeX(preset), y + 46, names[i], 12, on ? 700 : 400,
+                     on || hover_ == id ? ACCENT : WHITE);
+            hit(sizeX(preset) - 24, y + 45, 48, 18, id);
+        }
     }
 
     // One of the two right-hand pages, zoomed and faded for transitions.
@@ -623,7 +800,7 @@ private:
 
         trail::Settings s = m.s;
         if (i < 6) s.color = i; else s.style = i - 6;
-        s.size = 1;
+        s.size = 100;
         if (over) {
             // Glides to the right, waits for the tail to catch up, repeats.
             double phase = std::fmod(t_, 1.2);
@@ -633,13 +810,13 @@ private:
             };
             preview(g, x, y, 257, 72, s, glide, t_, trail::kLifetimes[s.length], alpha);
             Pt h = glide(t_);
-            head(g, x + h.x, y + h.y, m.dot, s.color, 1, alpha);
+            head(g, x + h.x, y + h.y, m.dot, s.color, 100, alpha);
         } else {
             auto straight = [](double pt) { return Pt{218 + (float)pt * 420, 36}; };
             s.length = 2;
             preview(g, x, y, 257, 72, s, straight, 0, 0.42, alpha);
             Pt h = straight(0);
-            head(g, x + h.x, y + h.y, m.dot, s.color, 1, alpha);
+            head(g, x + h.x, y + h.y, m.dot, s.color, 100, alpha);
         }
         if (selected(i)) outline(g, x - 1.5f, y - 1.5f, 260, 75, 13.5f, 3, fade(ACCENT, alpha));
         g.text(x, y + 82, kItems[i].name, 20, 700, fade(WHITE, alpha));

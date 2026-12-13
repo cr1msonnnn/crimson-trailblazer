@@ -348,7 +348,9 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         }
         point(lp, x, y);
         gUi->mouseMove(x, y, now());
-        SetCursor(LoadCursorW(nullptr, gUi->hitAt(x, y) ? (LPCWSTR)IDC_HAND : (LPCWSTR)IDC_ARROW));
+        SetCursor(LoadCursorW(nullptr, gUi->textAt(x, y)  ? (LPCWSTR)IDC_IBEAM
+                                       : gUi->hitAt(x, y) ? (LPCWSTR)IDC_HAND
+                                                          : (LPCWSTR)IDC_ARROW));
         return 0;
     case WM_DISPLAYCHANGE:
         if (gMax && gUi && gState == SHOWN) {
@@ -379,11 +381,18 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         gUi->mouseDown(x, y, now());
         return 0;
     case WM_LBUTTONUP:
-        if (!live) return 0;
-        ReleaseCapture();
-        point(lp, x, y);
-        gUi->mouseUp(x, y, now());
+        if (live) {
+            point(lp, x, y);
+            gUi->mouseUp(x, y, now());
+        }
+        if (GetCapture() == w) ReleaseCapture();
         return 0;
+    case WM_CAPTURECHANGED:
+        if (gUi) gUi->release();
+        return 0;
+    case WM_KILLFOCUS:
+        if (live) gUi->blur();
+        break;
     case WM_MOUSEWHEEL:
         if (live) gUi->wheel(-GET_WHEEL_DELTA_WPARAM(wp) / 120.f * 139);
         return 0;
@@ -394,7 +403,10 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         if (live) gUi->typed((unsigned)wp);
         return 0;
     case WM_KEYDOWN:
-        if (live && wp == VK_ESCAPE) gUi->escape();
+        if (!live) return 0;
+        if (wp == VK_ESCAPE) gUi->escape();
+        if (wp == VK_LEFT || wp == VK_DOWN) gUi->arrow(-1, GetKeyState(VK_SHIFT) < 0);
+        if (wp == VK_RIGHT || wp == VK_UP) gUi->arrow(1, GetKeyState(VK_SHIFT) < 0);
         return 0;
     case WM_CLOSE:  // Alt+F4 and the taskbar behave like the X button
         if (gHost) gHost->closeWindow();

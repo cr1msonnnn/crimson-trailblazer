@@ -91,7 +91,7 @@ void tick() {
     if (!gTrail.visible(t, s)) { hideOverlay(); return; }
 
     float x0 = 0, y0 = 0, x1 = 0, y1 = 0;
-    float reach = sprite ? std::max(sprite->w, sprite->h) / 2.f : trail::kRadii[s.size] * gScale;
+    float reach = sprite ? std::max(sprite->w, sprite->h) / 2.f : trail::radiusOf(s.size) * gScale;
     gTrail.bounds(reach + 2, x0, y0, x1, y1);
     int left = std::max((int)std::floor(x0), GetSystemMetrics(SM_XVIRTUALSCREEN));
     int top = std::max((int)std::floor(y0), GetSystemMetrics(SM_YVIRTUALSCREEN));
