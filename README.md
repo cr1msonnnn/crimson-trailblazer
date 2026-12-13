@@ -11,19 +11,9 @@ Code is very highly assisted by Claude
   <img src="https://img.shields.io/badge/claude-%23D97757.svg?style=for-the-badge&logo=claude&logoColor=white" alt="Claude" />
   <img src="https://img.shields.io/badge/c%2B%2B-%2300599C.svg?style=for-the-badge&logo=cplusplus&logoColor=white" alt="C++" />
   <img src="https://img.shields.io/badge/LICENSE-MIT-informational?style=for-the-badge" alt="LICENSE">
-  <img src="https://img.shields.io/github/actions/workflow/status/KhoiCookie/cursor-trailblazer/build.yml?style=for-the-badge" alt="BUILD STATUS">
 </p>
 
 ![hello, written by five cursor trails](preview.png)
-
-## Two editions
-
-| File | What you get |
-| --- | --- |
-| `CrimsonTrailblazer.exe` | The app window, plus the tray icon |
-| `CursorTrailblazer-Tray.exe` | Tray icon only, like the classic |
-
-They share the same settings. Run one at a time.
 
 ## Features
 
@@ -48,9 +38,7 @@ Choose **Import .osk** in the app window. Only `cursor.png` and `cursortrail.png
 
 `skin.ini` is not read, so the cursor is always centered and does not rotate or expand, and `cursormiddle.png` is ignored.
 
-The tray-only edition (`CursorTrailblazer-Tray.exe`) keeps the original name and has no skin import.
-
-Known limits:
+### Known limits:
 
 - Games and apps that draw their own cursor (such as Roblox) keep it instead of the dot.
 - The trail may not show over games in exclusive fullscreen, or over the Start menu and some other Windows panels.
@@ -65,7 +53,7 @@ sh build.sh
 
 ## Contributing
 
-Issues and pull requests are welcome. Ideas for a start: custom trail images and sparkles.
+Issues and pull requests are welcome.
 
 ## License
 
