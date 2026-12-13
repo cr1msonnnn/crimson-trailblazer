@@ -5,6 +5,7 @@
 #include <windows.h>
 #include <windowsx.h>
 #include <objidl.h>
+#include <dwmapi.h>
 #include <algorithm>
 namespace Gdiplus { using std::max; using std::min; }
 #include <gdiplus.h>
@@ -43,6 +44,10 @@ public:
     void translate(float x, float y) override { g->TranslateTransform(x, y); }
     void scale(float s) override { g->ScaleTransform(s, s); }
     void clip(float x, float y, float w, float h, float r) override {
+        if (r <= 0) {  // a plain rectangle is much cheaper than a path
+            g->SetClip(RectF(x, y, w, h), CombineModeIntersect);
+            return;
+        }
         std::vector<ui::Pt> p = ui::roundRect(x, y, w, h, r);
         GraphicsPath path;
         path.AddPolygon(points(p.data(), (int)p.size()), (INT)p.size());
@@ -81,7 +86,7 @@ public:
         ColorMatrix m = {{{1, 0, 0, 0, 0}, {0, 1, 0, 0, 0}, {0, 0, 1, 0, 0},
                           {0, 0, 0, alpha, 0}, {0, 0, 0, 0, 1}}};
         ImageAttributes attributes;
-        attributes.SetColorMatrix(&m);
+        if (alpha < 0.999f) attributes.SetColorMatrix(&m);  // only fades need it
         PointF corners[3] = {{x, y}, {x + w, y}, {x, y + h}};
         g->DrawImage(&bitmap, corners, 3, 0, 0, (REAL)pw, (REAL)ph, UnitPixel, &attributes);
     }
@@ -159,13 +164,18 @@ ULONG_PTR gToken;
 HWND gWnd, gOwner;
 Surface gPage, gCanvas;  // the window's content, and the taller area it slides through
 State gState = HIDDEN;
-float gScale = 1;
+float gScale = 1, gNormalScale = 1;
 int gW, gH;
 POINT gRest;       // top-left corner when resting
+POINT gRestore;    // where the window goes back to after being maximized
+bool gMax = false;    // filling the screen
+bool gMoved = false;  // size or place changed; the next frame applies it
 int gScreenTop;    // top edge of that monitor
 bool gPlaced = false, gQuitAfter = false, gTracking = false;
+bool gSnapped = false;  // the page for the current slide has been drawn
 double gStart, gLastFrame;
 constexpr double kOpenTime = 0.42, kCloseTime = 0.28;
+constexpr double kMinFrame = 0.0075;  // screens above 130 Hz skip refreshes to save CPU
 
 double now() {
     LARGE_INTEGER f, t;
@@ -180,10 +190,39 @@ bool animationsOn() {
     return on != FALSE;
 }
 
+// Fills a monitor, leaving the taskbar free.
+void fill(HMONITOR monitor) {
+    MONITORINFO mi = {};
+    mi.cbSize = sizeof(mi);
+    GetMonitorInfoW(monitor, &mi);
+    gW = mi.rcWork.right - mi.rcWork.left;
+    gH = mi.rcWork.bottom - mi.rcWork.top;
+    gScale = std::min(gW / ui::kWidth, gH / ui::kHeight);
+    gUi->width = gW / gScale;
+    gUi->height = gH / gScale;
+    gUi->maximized = true;
+    gRest = {mi.rcWork.left, mi.rcWork.top};
+    gScreenTop = mi.rcMonitor.top;
+}
+
+void normalSize() {
+    gScale = gNormalScale;
+    gW = (int)std::lround(ui::kWidth * gScale);
+    gH = (int)std::lround(ui::kHeight * gScale);
+    gUi->width = ui::kWidth;
+    gUi->height = ui::kHeight;
+    gUi->maximized = false;
+}
+
 // Centre on the monitor the mouse is on, or keep where the user dragged it.
 void place() {
     POINT p;
     GetCursorPos(&p);
+    if (gMax) {  // stay on the same monitor, unless it has been unplugged
+        HMONITOR same = MonitorFromPoint(gRest, MONITOR_DEFAULTTONULL);
+        fill(same ? same : MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST));
+        return;
+    }
     MONITORINFO mi = {};
     mi.cbSize = sizeof(mi);
     GetMonitorInfoW(MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST), &mi);
@@ -198,67 +237,96 @@ void place() {
     gScreenTop = mi.rcMonitor.top;
 }
 
-void present(Surface& surface, POINT at) {
+// Waits for the screen to refresh, so animation steps land evenly. Ordinary
+// Windows timeouts only tick about every 16 ms and made frames arrive unevenly.
+void waitForRefresh() {
+    for (int i = 0; i < 4; ++i) {
+        if (DwmFlush() != S_OK) break;
+        if (now() - gLastFrame >= kMinFrame) return;
+    }
+    if (now() - gLastFrame < kMinFrame) Sleep(8);  // never spin
+}
+
+void present(Surface& surface, POINT at, int w, int h) {
     POINT src = {0, 0};
-    SIZE size = {surface.w, surface.h};
+    SIZE size = {w, h};
     BLENDFUNCTION blend = {AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
     UpdateLayeredWindow(gWnd, nullptr, &at, &size, surface.dc, &src, 0, &blend, ULW_ALPHA);
 }
 
+void drawPage(double t) {
+    Bitmap page(gW, gH, gW * 4, PixelFormat32bppPARGB, (BYTE*)gPage.bits);
+    Graphics g(&page);
+    g.Clear(Color(0, 0, 0, 0));
+    g.SetSmoothingMode(SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(PixelOffsetModeHalf);
+    g.SetTextRenderingHint(TextRenderingHintAntiAlias);
+    g.SetInterpolationMode(InterpolationModeBilinear);
+    g.ScaleTransform(gScale, gScale);
+    gGfx->g = &g;
+    gUi->animations = animationsOn();
+    gUi->draw(*gGfx, t, gScale);
+    gGfx->g = nullptr;
+}
+
 void render() {
     if (!gPage.ensure(gW, gH)) return;
-    double t = now();
-    gLastFrame = t;
-    Bitmap page(gW, gH, gW * 4, PixelFormat32bppPARGB, (BYTE*)gPage.bits);
-    {
-        Graphics g(&page);
-        g.Clear(Color(0, 0, 0, 0));
-        g.SetSmoothingMode(SmoothingModeAntiAlias);
-        g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.SetTextRenderingHint(TextRenderingHintAntiAlias);
-        g.SetInterpolationMode(InterpolationModeHighQualityBilinear);
-        g.ScaleTransform(gScale, gScale);
-        gGfx->g = &g;
-        gUi->animations = animationsOn();
-        gUi->draw(*gGfx, t, gScale);
-        gGfx->g = nullptr;
-    }
+    gLastFrame = now();
 
     if (gState == SHOWN) {
-        RECT r;
-        GetWindowRect(gWnd, &r);
-        present(gPage, {r.left, r.top});
+        drawPage(gLastFrame);
+        POINT at = gRest;
+        if (!gMoved) {
+            RECT r;
+            GetWindowRect(gWnd, &r);
+            at = {r.left, r.top};
+        }
+        gMoved = false;
+        present(gPage, at, gW, gH);
         return;
     }
 
     bool opening = gState == OPENING;
-    float u = (float)((t - gStart) / (opening ? kOpenTime : kCloseTime));
-    ui::Pose pose = ui::slidePose(u, opening);
-    int pad = (int)(100 * gScale);
-    int above = gRest.y - gScreenTop;
-    if (!gCanvas.ensure(gW + 2 * pad, above + gH + pad)) return;
-    float travel = (float)(above + gH + pad);
-    {
-        Bitmap canvas(gCanvas.w, gCanvas.h, gCanvas.w * 4, PixelFormat32bppPARGB, (BYTE*)gCanvas.bits);
-        Graphics g(&canvas);
-        g.Clear(Color(0, 0, 0, 0));
-        g.SetInterpolationMode(InterpolationModeBilinear);
-        g.SetPixelOffsetMode(PixelOffsetModeHalf);
-        g.TranslateTransform(pad + gW / 2.f, above + gH / 2.f - pose.drop * travel);
-        g.RotateTransform(pose.angle);
-        g.DrawImage(&page, RectF(-gW / 2.f, -gH / 2.f, (REAL)gW, (REAL)gH));
+    if (!gSnapped) {
+        // The page is drawn once, then only moved and tilted: redrawing it at
+        // every step was too slow. Opening draws it as it will look on landing,
+        // so nothing jumps when it comes alive.
+        drawPage(gLastFrame + (opening ? kOpenTime : 0));
+        gSnapped = true;
+        gStart = gLastFrame = now();
     }
-    GdiFlush();
-    present(gCanvas, {gRest.x - pad, gScreenTop});
+
+    float u = (float)((now() - gStart) / (opening ? kOpenTime : kCloseTime));
+    ui::Pose pose = ui::slidePose(u, opening);
+    // A maximized window slides straight: tilted, it would show gaps in the
+    // corners, and turning that many pixels is too slow to stay smooth.
+    if (gMax) pose = {std::max(pose.drop, 0.f), 0};
+    // The canvas holds the window at its steepest tilt, 8 degrees.
+    int cw = gMax ? gW : gW + (int)(gH * 0.14f) + 4;
+    int ch = gMax ? gH : gH + (int)(gW * 0.14f) + 4;
+    if (gCanvas.ensure(cw, ch)) {
+        float travel = (float)(gRest.y - gScreenTop + gH) + 100 * gScale;
+        float cx = gRest.x + gW / 2.f, cy = gRest.y + gH / 2.f - pose.drop * travel;
+        int left = gRest.x - (cw - gW) / 2;
+        // Cut off at the top of the screen, so it never shows on a monitor above.
+        int top = std::max((int)std::floor(cy - ch / 2.f), gScreenTop);
+        int h = std::clamp((int)std::ceil(cy + ch / 2.f) - top, 1, ch);
+        GdiFlush();
+        ui::turnBlit((const uint32_t*)gPage.bits, gW, gH, (uint32_t*)gCanvas.bits, cw,
+                     cw, h, cx - left, cy - top, pose.angle);
+        present(gCanvas, {left, top}, cw, h);
+    } else {
+        u = 1;  // out of memory: skip the slide
+    }
 
     if (u < 1) return;
+    gCanvas.release();
     if (opening) {
         gState = SHOWN;
-        present(gPage, gRest);
+        present(gPage, gRest, gW, gH);
     } else {
         gState = HIDDEN;
         ShowWindow(gWnd, SW_HIDE);
-        gCanvas.release();
         if (gQuitAfter) DestroyWindow(gOwner);
     }
 }
@@ -282,6 +350,12 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
         gUi->mouseMove(x, y, now());
         SetCursor(LoadCursorW(nullptr, gUi->hitAt(x, y) ? (LPCWSTR)IDC_HAND : (LPCWSTR)IDC_ARROW));
         return 0;
+    case WM_DISPLAYCHANGE:
+        if (gMax && gUi && gState == SHOWN) {
+            fill(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST));
+            gMoved = true;
+        }
+        break;
     case WM_MOUSELEAVE:
         gTracking = false;
         if (gUi) gUi->mouseLeave();
@@ -292,7 +366,7 @@ LRESULT CALLBACK proc(HWND w, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_LBUTTONDOWN:
         if (!live) return 0;
         point(lp, x, y);
-        if (!gUi->hitAt(x, y)) {  // empty space drags the window
+        if (!gMax && !gUi->hitAt(x, y)) {  // empty space drags the window
             ReleaseCapture();
             SendMessageW(w, WM_NCLBUTTONDOWN, HTCAPTION, 0);
             RECT r;
@@ -343,8 +417,8 @@ bool init(HINSTANCE inst, Host& host, float dpiScale) {
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
     gScale = std::min({dpiScale * 0.9f, (work.right - work.left) * 0.95f / ui::kWidth,
                        (work.bottom - work.top) * 0.95f / ui::kHeight});
-    gW = (int)std::lround(ui::kWidth * gScale);
-    gH = (int)std::lround(ui::kHeight * gScale);
+    gNormalScale = gScale;
+    normalSize();
 
     WNDCLASSEXW wc = {};
     wc.cbSize = sizeof(wc);
@@ -366,7 +440,7 @@ void open() {
         if (gState == HIDDEN) place();
         gQuitAfter = false;
         gState = animationsOn() ? OPENING : SHOWN;
-        gStart = now();
+        gSnapped = false;
         if (gState == SHOWN) SetWindowPos(gWnd, nullptr, gRest.x, gRest.y, gW, gH, SWP_NOZORDER);
         render();  // draw before showing, so nothing flashes
         ShowWindow(gWnd, SW_SHOW);
@@ -386,29 +460,51 @@ void close(bool thenQuit, HWND owner) {
     }
     RECT r;
     GetWindowRect(gWnd, &r);
-    if (gState == SHOWN) { gRest = {r.left, r.top}; place(); }
+    if (gState == SHOWN && !gMoved) { gRest = {r.left, r.top}; place(); }
+    gMoved = false;
     gUi->mouseLeave();
     gUi->escape();
     gState = CLOSING;
-    gStart = now();
+    gSnapped = false;
 }
 
 HWND handle() { return gWnd; }
 
 void minimize() { ShowWindow(gWnd, SW_MINIMIZE); }
 
+void toggleMaximize() {
+    if (!gUi || gState != SHOWN) return;
+    gMax = !gMax;
+    if (gMax) {
+        RECT r;
+        GetWindowRect(gWnd, &r);
+        gRestore = {r.left, r.top};
+        fill(MonitorFromWindow(gWnd, MONITOR_DEFAULTTONEAREST));
+    } else {
+        normalSize();
+        gRest = gRestore;
+        place();  // back where it was, or centred if that screen is gone
+    }
+    gMoved = true;
+    gUi->mouseLeave();
+}
+
 void refresh() { gLastFrame = 0; }
 
 int frame() {
     if (!gWnd || gState == HIDDEN || IsIconic(gWnd)) return -1;
-    // Full speed while in use or sliding; slower in the background.
-    int interval = gState != SHOWN || GetForegroundWindow() == gWnd ? 15 : 66;
-    double due = gLastFrame + interval / 1000.0 - now();
-    if (due <= 0.001) {
+    // In use or sliding: one frame per screen refresh.
+    if (gState != SHOWN || GetForegroundWindow() == gWnd) {
         render();
-        return gState == HIDDEN ? -1 : interval;
+        if (gState == HIDDEN) return -1;
+        waitForRefresh();
+        return 0;
     }
-    return (int)(due * 1000) + 1;
+    // Slower in the background.
+    double due = gLastFrame + 0.066 - now();
+    if (due > 0.001) return (int)(due * 1000) + 1;
+    render();
+    return 66;
 }
 
 void shutdown() {

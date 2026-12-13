@@ -30,4 +30,5 @@ struct Host {
     virtual void closeWindow() = 0;
     virtual void minimizeWindow() = 0;
     virtual void importSkin() = 0;  // ask for an .osk file and use it
+    virtual void toggleMaximize() = 0;
 };

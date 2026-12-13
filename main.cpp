@@ -276,6 +276,11 @@ public:
     }
     // Opened from the message loop, not from inside the click that asked for it.
     void importSkin() override { PostMessageW(gWnd, WM_IMPORT, 0, 0); }
+    void toggleMaximize() override {
+#ifndef TRAY_ONLY
+        window::toggleMaximize();
+#endif
+    }
 } gApp;
 
 #ifndef TRAY_ONLY

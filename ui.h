@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
@@ -91,7 +92,7 @@ const Item kItems[8] = {
     {"Classic Dots", "The rhythm-game classic: a neat line of fading dots."}};
 
 const Color WHITE{255, 255, 255}, BG{24, 14, 17}, BOX{52, 28, 34}, EDGE{112, 40, 52},
-    DIM{188, 88, 102}, CRIMSON{164, 40, 60}, ACCENT{255, 82, 96}, DARK{24, 10, 13},
+    DIM{188, 88, 102}, CRIMSON{164, 40, 60}, PURPLE{88, 79, 153}, ACCENT{255, 82, 96}, DARK{24, 10, 13},
     KNOB{122, 20, 36};
 
 // Opening and closing: the window drops in from the top of the screen with a
@@ -112,9 +113,61 @@ inline Pose slidePose(float u, bool opening) {
     return {1 - shown, -8.f * (1 - shown)};
 }
 
+// Copies a premultiplied image into dst, turned clockwise by deg degrees, with
+// its centre at (cx, cy). Everything around it is cleared. Used for the slide,
+// because turning a whole window with GDI+ is too slow to animate.
+inline void turnBlit(const uint32_t* src, int sw, int sh, uint32_t* dst, int stride,
+                     int dw, int dh, float cx, float cy, float deg) {
+    if (deg == 0) {  // no tilt: a straight copy, to the nearest pixel
+        const int left = (int)std::lround(cx - sw / 2.f), top = (int)std::lround(cy - sh / 2.f);
+        const int from = std::max(0, left), to = std::min(dw, left + sw);
+        for (int y = 0; y < dh; ++y) {
+            uint32_t* out = dst + (size_t)y * stride;
+            std::memset(out, 0, (size_t)dw * 4);
+            if (y >= top && y < top + sh && to > from)
+                std::memcpy(out + from, src + (size_t)(y - top) * sw + (from - left),
+                            (size_t)(to - from) * 4);
+        }
+        return;
+    }
+    const float rad = deg * 3.14159265f / 180, c = std::cos(rad), s = std::sin(rad);
+    const int du = (int)std::lround(c * 65536), dv = (int)std::lround(-s * 65536);
+    auto at = [&](int x, int y) -> uint32_t {
+        return x >= 0 && y >= 0 && x < sw && y < sh ? src[(size_t)y * sw + x] : 0;
+    };
+    auto mix = [](uint32_t a, uint32_t b, uint32_t w) {  // w runs from 0 to 256
+        uint32_t rb = ((a & 0x00ff00ff) * (256 - w) + (b & 0x00ff00ff) * w) >> 8;
+        uint32_t ag = ((a >> 8) & 0x00ff00ff) * (256 - w) + ((b >> 8) & 0x00ff00ff) * w;
+        return (rb & 0x00ff00ff) | (ag & 0xff00ff00);
+    };
+    for (int y = 0; y < dh; ++y) {
+        const float dx = 0.5f - cx, dy = y + 0.5f - cy;
+        int u = (int)std::lround((c * dx + s * dy + sw / 2.f - 0.5f) * 65536);
+        int v = (int)std::lround((-s * dx + c * dy + sh / 2.f - 0.5f) * 65536);
+        uint32_t* out = dst + (size_t)y * stride;
+        for (int x = 0; x < dw; ++x, u += du, v += dv) {
+            const int px = u >> 16, py = v >> 16;
+            const uint32_t fx = u >> 8 & 255, fy = v >> 8 & 255;
+            if (px >= 0 && py >= 0 && px < sw - 1 && py < sh - 1) {
+                const uint32_t* p = src + (size_t)py * sw + px;
+                const uint32_t a = p[0], b = p[1], d = p[sw], e = p[sw + 1];
+                out[x] = a == b && a == d && a == e ? a  // flat colour, most of the window
+                                                    : mix(mix(a, b, fx), mix(d, e, fx), fy);
+            } else if (px < -1 || py < -1 || px >= sw || py >= sh) {
+                out[x] = 0;
+            } else {  // the edge, blended with nothing so it stays smooth
+                out[x] = mix(mix(at(px, py), at(px + 1, py), fx),
+                             mix(at(px, py + 1), at(px + 1, py + 1), fx), fy);
+            }
+        }
+    }
+}
+
 class Ui {
 public:
     bool animations = true;  // off when Windows animations are turned off
+    bool maximized = false;  // square corners and a "back to window" button
+    float width = kWidth, height = kHeight;  // the window's size; larger when maximized
 
     explicit Ui(Host& host) : host_(host) {}
 
@@ -181,16 +234,23 @@ public:
         Model& m = host_.model();
 
         g.save();
-        rect(g, 0, 0, kWidth, kHeight, kRadius, BG);
+        rect(g, 0, 0, width, height, maximized ? 0 : kRadius, BG);
         sidebar(g, m);
-        rect(g, 362, 20, 7, 660, 4, {44, 22, 28});
+        rect(g, 362, 20, 7, height - 40, 4, {26, 22, 48});
 
         float d = tw(dDetails_, details_ ? 1.f : 0.f, .25);
         if (d < 0.999f) layer(g, 1 + 0.08f * d, 1 - d, !details_, false);
         if (d > 0.001f) layer(g, 0.92f + 0.08f * d, d, details_, true);
         searchBar(g);
+        if (settings_) hit(0, 0, width, height, hid(SCRIM));
+        // Settings and the window buttons stay pinned to the top right corner.
+        size_t pinned = hits_.size();
+        g.save();
+        g.translate(dx(), 0);
         settingsPanel(g, m);
         windowButtons(g);
+        g.restore();
+        for (size_t i = pinned; i < hits_.size(); ++i) hits_[i].x += dx();
         g.restore();
         hover_ = hitAt(mx_, my_);
     }
@@ -209,15 +269,17 @@ private:
     int hover_ = 0, down_ = 0, drag_ = 0;
     bool details_ = false, searching_ = false, focus_ = false, settings_ = false;
     int item_ = 0;
-    double played_ = -10, wiggle_ = -10;
+    double played_ = -10;
     std::string query_;
     std::shared_ptr<const trail::Skin> skin_;  // the skin the two images below come from
     int skinSize_ = -1;
     float skinScale_ = 0;
     trail::Sprite skinCursor_, skinTrail_;  // at preview size, in device pixels
-    Tween dDetails_, dSolo_, dDot_, dStart_, dTray_, dPanel_, dSearch_, dShift_;
+    Tween dDetails_, dSolo_, dDot_, dStart_, dTray_, dPanel_, dSearch_, dStretch_, dShift_;
     std::map<int, Tween> dHover_, dMore_, dGrow_;
 
+    float dx() const { return width - kWidth; }  // extra room when maximized
+    float dy() const { return height - kHeight; }
     float tw(Tween& x, float target, double dur, Ease e = EASE_OUT) {
         return x.go(target, t_, animations ? dur : 0, e);
     }
@@ -285,7 +347,7 @@ private:
         case STARTUP: host_.toggleStartup(); break;
         case TOTRAY: m.toTray = !m.toTray; host_.apply(); break;
         case MIN: settings_ = false; host_.minimizeWindow(); break;
-        case MAXBTN: wiggle_ = t; break;
+        case MAXBTN: settings_ = false; host_.toggleMaximize(); break;
         case CLOSE: settings_ = false; host_.closeWindow(); break;
         case IMPORT: host_.importSkin(); break;
         case SKIN: m.skinOn = !m.skinOn; if (m.skinOn) m.dot = true; host_.apply(); break;
@@ -405,9 +467,11 @@ private:
         else hit(22, 94, 305, 65, hid(PAUSE));
 
         // Live preview.
-        rect(g, 22, 179, 305, 263, 14, BOX);
-        auto circle = [](double pt) {
-            return Pt{152 + 82 * (float)std::cos(pt * 5.2), 131 + 72 * (float)std::sin(pt * 5.2)};
+        const float down = dy(), tall = 263 + down;
+        rect(g, 22, 179, 305, tall, 14, BOX);
+        auto circle = [tall](double pt) {
+            return Pt{152 + 82 * (float)std::cos(pt * 5.2),
+                      tall / 2 - 0.5f + 72 * (float)std::sin(pt * 5.2)};
         };
         double pt = m.paused ? 0 : t_;
         prepareSkin(m);
@@ -426,7 +490,7 @@ private:
         }
         g.restore();
 
-        centered(g, 174, 450, "Cursor preview", 20, 400, WHITE);
+        centered(g, 174, 450 + down, "Cursor preview", 20, 400, WHITE);
         static const char* lengths[] = {"Short", "Medium", "Long"};
         static const char* sizes[] = {"Small", "Medium", "Large"};
         std::string caption = std::string(kItems[m.s.color].name) + ", " + lengths[m.s.length] +
@@ -437,8 +501,8 @@ private:
         }
         centered(g, 174, 477, caption.c_str(), 14, 400, WHITE);
 
-        slider(g, 507, "Length", lengths[m.s.length], m.s.length, "Short", "Long", LEN);
-        slider(g, 579, "Size", sizes[m.s.size], m.s.size, "Small", "Large", SIZE_);
+        slider(g, 507 + down, "Length", lengths[m.s.length], m.s.length, "Short", "Long", LEN);
+        slider(g, 579 + down, "Size", sizes[m.s.size], m.s.size, "Small", "Large", SIZE_);
 
         toggle(g, dDot_, 22, 651, m.dot, BOX, 1);
         g.text(96, 656, m.skinCursor() ? "Skin Cursor" : "Dot Cursor", 13, 400, WHITE);
@@ -461,10 +525,11 @@ private:
     // One of the two right-hand pages, zoomed and faded for transitions.
     void layer(Gfx& g, float zoom, float alpha, bool active, bool isDetails) {
         g.save();
-        g.clip(369, 0, kWidth - 369, kHeight, 0);
-        g.translate(823, 350);
+        g.clip(369, 0, width - 369, height, 0);
+        const float cx = 823 + dx() / 2, cy = height / 2;
+        g.translate(cx, cy);
         g.scale(zoom);
-        g.translate(-823, -350);
+        g.translate(-cx, -cy);
         size_t before = hits_.size();
         if (isDetails) detailsPage(g, alpha);
         else homePage(g, alpha);
@@ -482,17 +547,17 @@ private:
             snprintf(count, sizeof count, "%d color%s", colors, colors == 1 ? "" : "s");
             g.text(402, 140, count, 15, 400, fade(WHITE, alpha));
         }
-        maxScroll_ = std::max(0.f, colors * 278.f - 21 - (kWidth - 402 - 12));
+        maxScroll_ = std::max(0.f, colors * 278.f - 21 - (width - 402 - 12));
         scroll_ = std::min(scroll_, maxScroll_);
         float x = 402 - scroll_;
         g.save();
-        g.clip(394, 160, kWidth - 394, 170, 0);
+        g.clip(394, 160, width - 394, 170, 0);
         size_t before = hits_.size();
         for (int i = 0; i < 6; ++i)
             if (matches(i)) { card(g, i, x, 172, alpha); x += 278; }
         for (size_t h = before; h < hits_.size(); ++h) {  // keep hits inside the row
             float left = std::max(hits_[h].x, 394.f);
-            hits_[h].w = std::max(0.f, std::min(hits_[h].x + hits_[h].w, kWidth) - left);
+            hits_[h].w = std::max(0.f, std::min(hits_[h].x + hits_[h].w, width) - left);
             hits_[h].x = left;
         }
         g.restore();
@@ -598,7 +663,9 @@ private:
         hit(402, 30, 54, 54, hid(BACKBTN));
         g.text(470, 45, kItems[item_].name, 20, 700, fade(WHITE, alpha));
 
-        rect(g, 402, 107, 840, 184, 14, fade(BOX, alpha));
+        // The big preview grows with the window, and the text below moves down.
+        const float pw = width - 440, ph = 184 + dy(), down = dy();
+        rect(g, 402, 107, pw, ph, 14, fade(BOX, alpha));
         trail::Settings s = m.s;
         if (item_ < 6) s.color = item_; else s.style = item_ - 6;
         double life = trail::kLifetimes[s.length];
@@ -606,28 +673,29 @@ private:
             std::vector<trail::Point> pts;
             for (const Move& v : trail_)
                 if (t_ - v.t < life) pts.push_back({v.x * ps_, v.y * ps_, v.t});
-            trailImage(g, 402, 107, 840, 184, s, pts, t_, alpha);
+            trailImage(g, 402, 107, pw, ph, s, pts, t_, alpha);
             head(g, 402 + trail_.back().x, 107 + trail_.back().y, m.dot, s.color, s.size, alpha);
         } else {
             trail_.clear();
-            auto eight = [](double pt) {
-                return Pt{420 + 320 * (float)std::sin(pt * 2.4), 92 + 58 * (float)std::sin(pt * 4.8)};
+            auto eight = [pw, ph](double pt) {
+                return Pt{pw / 2 + pw * 0.381f * (float)std::sin(pt * 2.4),
+                          ph / 2 + ph * 0.315f * (float)std::sin(pt * 4.8)};
             };
-            preview(g, 402, 107, 840, 184, s, eight, t_, life, alpha);
+            preview(g, 402, 107, pw, ph, s, eight, t_, life, alpha);
             Pt h = eight(t_);
             head(g, 402 + h.x, 107 + h.y, m.dot, s.color, s.size, alpha);
         }
-        hit(402, 107, 840, 184, hid(BIG));
+        hit(402, 107, pw, ph, hid(BIG));
 
-        g.text(402, 308, kItems[item_].name, 37, 800, fade(WHITE, alpha));
-        g.text(402, 357, "Built-in", 17, 400, fade(WHITE, alpha));
+        g.text(402, 308 + down, kItems[item_].name, 37, 800, fade(WHITE, alpha));
+        g.text(402, 357 + down, "Built-in", 17, 400, fade(WHITE, alpha));
         useButton(g, alpha);
-        g.text(402, 411, "Description", 23, 700, fade(WHITE, alpha));
-        g.text(402, 448, kItems[item_].desc, 17, 400, fade(WHITE, alpha));
+        g.text(402, 411 + down, "Description", 23, 700, fade(WHITE, alpha));
+        g.text(402, 448 + down, kItems[item_].desc, 17, 400, fade(WHITE, alpha));
     }
 
     void useButton(Gfx& g, float alpha) {
-        const float x = 1019, y = 314, w = 223, h = 62;
+        const float x = 1019 + dx(), y = 314 + dy(), w = 223, h = 62;
         bool used = selected(item_);
         float grow = tw(dGrow_[0], hover_ == hid(USE) && !used ? 1.f : 0.f, .15);
         g.save();
@@ -696,7 +764,9 @@ private:
     void searchBar(Gfx& g) {
         bool wide = !details_ || searching_;
         float w = tw(dSearch_, !wide ? 54.f : details_ ? 420.f : 588.f, .25, EASE_BACK);
-        float x = 990 - w, y = 30;
+        // On the home page the bar also takes up the extra width of a larger window.
+        w += dx() * std::clamp(tw(dStretch_, wide && !details_ ? 1.f : 0.f, .25), 0.f, 1.f);
+        float x = 990 + dx() - w, y = 30;
         rect(g, x, y, w, 54, 27, BOX);
         outline(g, x + 1.5f, y + 1.5f, w - 3, 51, 25.5f, 3, EDGE);
         std::vector<Pt> ring;
@@ -733,7 +803,6 @@ private:
     }
 
     void settingsPanel(Gfx& g, Model& m) {
-        if (settings_) hit(0, 0, kWidth, kHeight, hid(SCRIM));
         float u = tw(dPanel_, settings_ ? 1.f : 0.f, .22, EASE_BACK);
         float c = std::clamp(u, 0.f, 1.f);
         float x = 1002 - 216 * u, y = 30, w = 54 + 216 * u, h = 54 + 96 * u;
@@ -780,16 +849,13 @@ private:
         hit(1070, 58, 56, 36, hid(MIN));
 
         grow(2, hid(MAXBTN), 1160, 57);
-        std::vector<Pt> sq = roundRect(1140, 37, 40, 40, 7);
-        double u = (t_ - wiggle_) / 0.4;
-        if (animations && u >= 0 && u < 1) {  // no maximizing, just a "nope"
-            float a = 0.32f * (float)(std::sin(u * 3 * 3.14159) * (1 - u));
-            for (Pt& p : sq) {
-                float dx = p.x - 1160, dy = p.y - 57;
-                p = {1160 + dx * std::cos(a) - dy * std::sin(a), 57 + dx * std::sin(a) + dy * std::cos(a)};
-            }
+        if (maximized) {  // two stacked squares: back to a window
+            rect(g, 1150, 37, 30, 30, 6, EDGE);
+            rect(g, 1137, 44, 36, 36, 9, BG);
+            rect(g, 1140, 47, 30, 30, 6, EDGE);
+        } else {
+            rect(g, 1140, 37, 40, 40, 7, EDGE);
         }
-        g.fillPoly(sq.data(), (int)sq.size(), CRIMSON);
         g.restore();
         hit(1140, 37, 40, 40, hid(MAXBTN));
 
